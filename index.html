@@ -1,0 +1,1017 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Synaptic</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #020206;
+    overflow: hidden;
+    cursor: crosshair;
+    font-family: monospace;
+  }
+  canvas { position: fixed; top: 0; left: 0; }
+  #bg { z-index: 0; }
+  #main { z-index: 1; }
+  #bloom { z-index: 2; pointer-events: none; }
+  #start-overlay {
+    position: fixed; inset: 0;
+    background: rgba(2,2,6,0.96);
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    z-index: 10; color: #889; font-family: monospace;
+    transition: opacity 1.2s;
+  }
+  #start-overlay.hidden { opacity: 0; pointer-events: none; }
+  #start-overlay h1 {
+    font-size: 2.5rem; letter-spacing: 0.3em;
+    color: #aab; margin-bottom: 1rem; font-weight: 300;
+  }
+  #start-overlay p { font-size: 0.85rem; margin-bottom: 2rem; color: #556; }
+  #start-btn {
+    background: none; border: 1px solid #334;
+    color: #88a; padding: 0.8rem 2.5rem; font-family: monospace;
+    font-size: 1rem; cursor: pointer; letter-spacing: 0.15em;
+    transition: all 0.3s;
+  }
+  #start-btn:hover { border-color: #88a; color: #ccf; box-shadow: 0 0 20px rgba(120,120,255,0.15); }
+  #info {
+    position: fixed; bottom: 1rem; left: 1rem;
+    color: #223; font-size: 0.7rem; font-family: monospace;
+    pointer-events: none; z-index: 15;
+  }
+</style>
+</head>
+<body>
+<div id="start-overlay">
+  <h1>SYNAPTIC</h1>
+  <p>a living network that sees and sings</p>
+  <button id="start-btn">awaken</button>
+</div>
+<canvas id="bg"></canvas>
+<canvas id="main"></canvas>
+<canvas id="bloom"></canvas>
+<div id="info">click to stimulate &middot; drag to inject energy</div>
+<script>
+// ─── CONFIG ──────────────────────────────────────────────────
+const CFG = {
+  NODE_COUNT: 48,
+  CONNECTION_RADIUS: 200,
+  MAX_CONNECTIONS: 6,
+  FIRE_THRESHOLD: 0.7,
+  RESTING_POTENTIAL: 0.05,
+  REFRACTORY_DURATION: 350,
+  DECAY_RATE: 0.012,
+  TRANSMISSION_STRENGTH: 0.2,
+  TRANSMISSION_DELAY: 50,
+  GLOBAL_ENERGY_CAP: 20,
+  DAMPENING_FACTOR: 0.92,
+  ADAPTATION_RATE: 0.0008,
+  BASE_OCTAVE: 3,
+  OCTAVE_SPREAD: 3,
+  REVERB_DECAY: 3.5,
+  NOTE_DURATION: 0.8,
+  MASTER_VOLUME: 0.14,
+  TRAIL_ALPHA: 0.03,
+  NODE_BASE_RADIUS: 3,
+  NODE_GLOW_RADIUS: 45,
+  PARTICLE_COUNT_ON_FIRE: 16,
+  MAX_PARTICLES: 900,
+  BLOOM_SCALE: 0.3,
+
+  // wave ripples
+  WAVE_SPEED: 0.1,
+  WAVE_WAVELENGTH: 18,
+  WAVE_DAMPING: 0.0025,
+  WAVE_MAX_RADIUS: 140,
+
+  // game of life
+  GOL_ACTIVE_THRESHOLD: 0.4,
+  GOL_BIRTH_MIN: 2, GOL_BIRTH_MAX: 3,
+  GOL_SURVIVE_MIN: 2, GOL_SURVIVE_MAX: 4,
+  GOL_OVERCROWD: 5,
+  GOL_TICK_INTERVAL: 500,
+
+  // audio-visual feedback
+  AUDIO_FB_SMOOTHING: 0.92,
+  AUDIO_FB_BLOOM_MULT: 1.8,
+  AUDIO_FB_TRAIL_MULT: 1.5,
+  AUDIO_FB_WAVE_MULT: 1.4,
+  AUDIO_FB_DAMPEN: 0.85,
+
+  // autonomous
+  SPONTANEOUS_INTERVAL: 300,
+  SPONTANEOUS_STRENGTH: 0.45,
+  WAVE_INTERVAL: 4000,
+  CLUSTER_INTERVAL: 6000,
+  ROAMING_INTERVAL: 8000,
+};
+
+const PALETTE = [
+  { h: 340, s: 100, l: 55 }, { h: 315, s: 100, l: 55 },
+  { h: 260, s: 100, l: 60 }, { h: 190, s: 100, l: 55 },
+  { h: 160, s: 100, l: 55 }, { h: 55,  s: 100, l: 55 },
+  { h: 25,  s: 100, l: 55 }, { h: 220, s: 100, l: 60 },
+  { h: 280, s: 90,  l: 55 }, { h: 0,   s: 100, l: 50 },
+];
+
+const PENTATONIC = [0, 2, 4, 7, 9];
+const TAU = Math.PI * 2;
+function midiToFreq(m) { return 440 * Math.pow(2, (m - 69) / 12); }
+
+// ─── SIMPLEX NOISE ───────────────────────────────────────────
+const GRAD = [[1,1],[-1,1],[1,-1],[-1,-1],[1,0],[-1,0],[0,1],[0,-1]];
+const PERM = new Uint8Array(512);
+{ const p = []; for (let i = 0; i < 256; i++) p[i] = i;
+  for (let i = 255; i > 0; i--) { const j = Math.floor(Math.random()*(i+1)); [p[i],p[j]]=[p[j],p[i]]; }
+  for (let i = 0; i < 512; i++) PERM[i] = p[i & 255]; }
+function noise2D(x, y) {
+  const F2=0.5*(Math.sqrt(3)-1),G2=(3-Math.sqrt(3))/6;
+  const s=(x+y)*F2,i=Math.floor(x+s),j=Math.floor(y+s);
+  const t=(i+j)*G2,x0=x-(i-t),y0=y-(j-t);
+  const [i1,j1]=x0>y0?[1,0]:[0,1];
+  const x1=x0-i1+G2,y1=y0-j1+G2,x2=x0-1+2*G2,y2=y0-1+2*G2;
+  const ii=i&255,jj=j&255;
+  let n0=0,n1=0,n2=0;
+  let t0=0.5-x0*x0-y0*y0;if(t0>0){t0*=t0;const g=GRAD[PERM[ii+PERM[jj]]%8];n0=t0*t0*(g[0]*x0+g[1]*y0);}
+  let t1=0.5-x1*x1-y1*y1;if(t1>0){t1*=t1;const g=GRAD[PERM[ii+i1+PERM[jj+j1]]%8];n1=t1*t1*(g[0]*x1+g[1]*y1);}
+  let t2=0.5-x2*x2-y2*y2;if(t2>0){t2*=t2;const g=GRAD[PERM[ii+1+PERM[jj+1]]%8];n2=t2*t2*(g[0]*x2+g[1]*y2);}
+  return 70*(n0+n1+n2);
+}
+
+// ─── AUDIO-VISUAL FEEDBACK STATE ─────────────────────────────
+const audioFB = {
+  energy: 0,       // smoothed audio energy (0-1)
+  density: 0,      // how many notes are playing (0-1)
+  bassEnergy: 0,   // low frequency energy
+  highEnergy: 0,   // high frequency energy
+  recentFirings: 0,// firings in last window
+
+  update(activeVoices, maxVoices, firedNodes) {
+    const rawDensity = activeVoices / maxVoices;
+    this.density += (rawDensity - this.density) * (1 - CFG.AUDIO_FB_SMOOTHING);
+
+    // accumulate from fired nodes
+    let bassE = 0, highE = 0;
+    for (const n of firedNodes) {
+      if (n.freq < 250) bassE += 0.3;
+      else if (n.freq > 500) highE += 0.3;
+    }
+    this.bassEnergy += (bassE - this.bassEnergy) * 0.1;
+    this.highEnergy += (highE - this.highEnergy) * 0.1;
+
+    // dampen everything
+    this.bassEnergy *= CFG.AUDIO_FB_DAMPEN;
+    this.highEnergy *= CFG.AUDIO_FB_DAMPEN;
+
+    this.energy = Math.min(1, this.density * 0.5 + this.bassEnergy * 0.3 + this.highEnergy * 0.2);
+    this.recentFirings = firedNodes.length;
+  },
+
+  // visual modulators — all return 1.0 at rest, scale up with audio
+  bloomMod() { return 1 + this.energy * (CFG.AUDIO_FB_BLOOM_MULT - 1); },
+  trailMod() { return 1 + this.energy * (CFG.AUDIO_FB_TRAIL_MULT - 1); },
+  waveMod()  { return 1 + this.bassEnergy * (CFG.AUDIO_FB_WAVE_MULT - 1); },
+  colorShift() { return this.highEnergy * 30; }, // hue rotation from treble
+  satBoost()   { return 1 + this.energy * 0.3; },
+};
+
+// ─── PARTICLES ───────────────────────────────────────────────
+class Particle {
+  constructor(x, y, vx, vy, color, life, size) {
+    this.x=x;this.y=y;this.vx=vx;this.vy=vy;
+    this.color=color;this.life=life;this.maxLife=life;this.size=size;this.alive=true;
+  }
+  update(dt) {
+    this.x+=this.vx*dt;this.y+=this.vy*dt;
+    this.vx*=0.97;this.vy*=0.97;this.life-=dt;
+    if(this.life<=0)this.alive=false;
+  }
+}
+const particles = [];
+function emitParticles(x,y,color,count) {
+  for(let i=0;i<count&&particles.length<CFG.MAX_PARTICLES;i++){
+    const a=Math.random()*TAU,sp=0.8+Math.random()*3;
+    particles.push(new Particle(x,y,Math.cos(a)*sp,Math.sin(a)*sp,
+      {h:color.h+(Math.random()*40-20),s:Math.min(100,color.s+10),l:Math.min(85,color.l+20)},
+      400+Math.random()*900,0.5+Math.random()*2.5));
+  }
+}
+function emitConnectionParticle(src,tgt,color) {
+  if(particles.length>=CFG.MAX_PARTICLES)return;
+  const t=Math.random()*0.3;
+  const x=src.x+(tgt.x-src.x)*t,y=src.y+(tgt.y-src.y)*t;
+  const dx=tgt.x-src.x,dy=tgt.y-src.y,d=Math.sqrt(dx*dx+dy*dy)||1;
+  const sp=1+Math.random()*0.8;
+  particles.push(new Particle(x,y,(dx/d)*sp+(Math.random()-0.5)*0.4,(dy/d)*sp+(Math.random()-0.5)*0.4,
+    {h:color.h,s:color.s,l:Math.min(85,color.l+15)},300+Math.random()*400,0.4+Math.random()*1.5));
+}
+
+// ─── NODE ────────────────────────────────────────────────────
+class Node {
+  constructor(x, y, id) {
+    this.id = id;
+    this.x = x; this.y = y;
+    this.vx = (Math.random()-0.5)*0.6;
+    this.vy = (Math.random()-0.5)*0.6;
+    this.potential = CFG.RESTING_POTENTIAL + Math.random()*0.1;
+    this.fired = false;
+    this.lastFireTime = -Infinity;
+    this.connections = [];
+    this.pendingInputs = [];
+
+    this.color = { ...PALETTE[id % PALETTE.length] };
+    this.color.h += (Math.random()*20-10);
+
+    const octave = CFG.BASE_OCTAVE + Math.floor(Math.random()*CFG.OCTAVE_SPREAD);
+    this.midiNote = 12*(octave+1) + PENTATONIC[id%PENTATONIC.length];
+    this.freq = midiToFreq(this.midiNote);
+
+    this.glowIntensity = 0;
+    this.trail = [];
+    this.pulsePhase = Math.random()*TAU;
+    this.breathe = 0;
+    this.noiseOffsetX = Math.random()*1000;
+    this.noiseOffsetY = Math.random()*1000;
+    this.orbitAngle = Math.random()*TAU;
+    this.orbitSpeed = (0.0003+Math.random()*0.0006)*(Math.random()>0.5?1:-1);
+    this.homeX = x; this.homeY = y;
+
+    // continuous wave field
+    this.waveOriginTime = -99999; // when last wave was emitted
+    this.waveAmplitude = 0;       // current wave strength
+
+    // game of life state
+    this.golState = 'quiescent'; // quiescent, nascent, alive, dying
+    this.golAge = 0;
+    this.golNextState = null;
+  }
+
+  get activeNeighborCount() {
+    let count = 0;
+    for (const conn of this.connections) {
+      if (conn.target.potential > CFG.GOL_ACTIVE_THRESHOLD || conn.target.glowIntensity > 0.3) count++;
+    }
+    return count;
+  }
+
+  inRefractory(now) { return (now - this.lastFireTime) < CFG.REFRACTORY_DURATION; }
+
+  update(now, dt, globalEnergy) {
+    // synaptic inputs
+    for (let i = this.pendingInputs.length-1; i >= 0; i--) {
+      const inp = this.pendingInputs[i];
+      if (now >= inp.arriveTime) {
+        if (!this.inRefractory(now)) this.potential += inp.strength;
+        this.pendingInputs.splice(i, 1);
+      }
+    }
+
+    // game of life modulation
+    this.applyGoLEffects(dt);
+
+    // decay
+    this.potential += (CFG.RESTING_POTENTIAL - this.potential) * CFG.DECAY_RATE;
+    const energyRatio = globalEnergy / CFG.GLOBAL_ENERGY_CAP;
+    if (energyRatio > 0.7) this.potential *= 1-(energyRatio-0.7)*0.3;
+    this.potential = Math.max(0, Math.min(1, this.potential));
+
+    // fire check
+    this.fired = false;
+    if (this.potential >= CFG.FIRE_THRESHOLD && !this.inRefractory(now)) this.fire(now);
+
+    this.glowIntensity *= 0.92;
+    this.breathe = 0.35 + 0.2*Math.sin(now*0.002+this.pulsePhase);
+
+    // wave amplitude decay
+    const waveAge = (now - this.waveOriginTime) * 0.001;
+    this.waveAmplitude = Math.max(0, this.waveAmplitude - CFG.WAVE_DAMPING * dt);
+
+    // audio feedback modulates wave
+    this.waveAmplitude *= (1 + (audioFB.waveMod() - 1) * 0.02);
+
+    // movement
+    const w = window.innerWidth, h = window.innerHeight;
+    const timeS = now * 0.001;
+    const ns = 0.002;
+    this.vx += noise2D(this.x*ns+this.noiseOffsetX+timeS*0.05, this.y*ns+this.noiseOffsetY) * 0.008;
+    this.vy += noise2D(this.x*ns+this.noiseOffsetX+100, this.y*ns+this.noiseOffsetY+timeS*0.05) * 0.008;
+
+    this.orbitAngle += this.orbitSpeed * dt;
+    const orbR = 30+20*Math.sin(timeS*0.1+this.pulsePhase);
+    this.vx += (this.homeX+Math.cos(this.orbitAngle)*orbR - this.x)*0.0004;
+    this.vy += (this.homeY+Math.sin(this.orbitAngle)*orbR - this.y)*0.0004;
+    this.homeX += Math.sin(timeS*0.03+this.id*0.5)*0.05;
+    this.homeY += Math.cos(timeS*0.025+this.id*0.7)*0.05;
+
+    for (const conn of this.connections) {
+      const other = conn.target;
+      const dx=other.x-this.x, dy=other.y-this.y, dist=Math.sqrt(dx*dx+dy*dy);
+      if (other.glowIntensity > 0.3 && dist > 30) {
+        this.vx += (dx/dist)*0.006*other.glowIntensity;
+        this.vy += (dy/dist)*0.006*other.glowIntensity;
+      }
+      if (dist < 35 && dist > 0) { this.vx -= (dx/dist)*0.02; this.vy -= (dy/dist)*0.02; }
+    }
+    if (this.glowIntensity > 0.8) {
+      const ba = Math.random()*TAU;
+      this.vx += Math.cos(ba)*0.3*this.glowIntensity;
+      this.vy += Math.sin(ba)*0.3*this.glowIntensity;
+    }
+
+    const margin = 50;
+    if(this.x<margin){this.vx+=(margin-this.x)*0.01;this.homeX=Math.max(margin,this.homeX);}
+    if(this.x>w-margin){this.vx-=(this.x-(w-margin))*0.01;this.homeX=Math.min(w-margin,this.homeX);}
+    if(this.y<margin){this.vy+=(margin-this.y)*0.01;this.homeY=Math.max(margin,this.homeY);}
+    if(this.y>h-margin){this.vy-=(this.y-(h-margin))*0.01;this.homeY=Math.min(h-margin,this.homeY);}
+    this.vx *= 0.993; this.vy *= 0.993;
+    const speed = Math.sqrt(this.vx*this.vx+this.vy*this.vy);
+    if (speed > 2.5) { this.vx=(this.vx/speed)*2.5; this.vy=(this.vy/speed)*2.5; }
+    this.x += this.vx; this.y += this.vy;
+
+    this.trail.push({ x:this.x, y:this.y, a:this.potential+this.glowIntensity*0.6 });
+    if (this.trail.length > 24) this.trail.shift();
+    for (const t of this.trail) t.a *= 0.87;
+  }
+
+  applyGoLEffects(dt) {
+    switch(this.golState) {
+      case 'nascent':
+        // newly born — boost potential gently
+        this.potential = Math.min(1, this.potential + 0.002 * dt * 0.06);
+        this.golAge += dt;
+        if (this.golAge > 2000) this.golState = 'alive';
+        break;
+      case 'alive':
+        // alive cells maintain slightly higher resting potential and glow more
+        this.potential = Math.max(this.potential, CFG.RESTING_POTENTIAL + 0.15);
+        this.breathe += 0.05;
+        this.golAge += dt;
+        break;
+      case 'dying':
+        // dying cells decay faster
+        this.potential *= 0.995;
+        this.glowIntensity *= 0.98;
+        this.golAge += dt;
+        if (this.golAge > 1500) this.golState = 'quiescent';
+        break;
+    }
+  }
+
+  fire(now) {
+    this.fired = true;
+    this.lastFireTime = now;
+    this.glowIntensity = 1;
+
+    // emit continuous wave
+    this.waveOriginTime = now;
+    this.waveAmplitude = 1;
+
+    emitParticles(this.x, this.y, this.color, CFG.PARTICLE_COUNT_ON_FIRE);
+    for (const conn of this.connections) {
+      const strength = CFG.TRANSMISSION_STRENGTH * conn.weight * CFG.DAMPENING_FACTOR;
+      conn.target.pendingInputs.push({ strength, arriveTime: now + CFG.TRANSMISSION_DELAY + Math.random()*30 });
+      conn.activity = 1;
+      conn.weight = Math.max(0.2, conn.weight - CFG.ADAPTATION_RATE);
+      for (let i=0;i<3;i++) emitConnectionParticle(this, conn.target, this.color);
+    }
+    this.potential = 0;
+    // firing promotes to alive in GoL
+    if (this.golState === 'quiescent' || this.golState === 'nascent') {
+      this.golState = 'alive'; this.golAge = 0;
+    }
+  }
+
+  // get wave displacement at distance r from this node at time now
+  getWaveAt(r, now) {
+    if (this.waveAmplitude < 0.01) return 0;
+    const elapsed = (now - this.waveOriginTime) * 0.001;
+    const waveFront = elapsed * CFG.WAVE_SPEED * 1000; // pixels
+    if (r > waveFront || r > CFG.WAVE_MAX_RADIUS) return 0;
+
+    // continuous sinusoidal wave with decay
+    const distFromFront = waveFront - r;
+    const spatialPhase = r / CFG.WAVE_WAVELENGTH * TAU;
+    const temporalDecay = Math.exp(-r * 0.012) * this.waveAmplitude;
+    const envelope = Math.min(1, distFromFront * 0.05); // smooth leading edge
+    return Math.sin(spatialPhase - elapsed * 8) * temporalDecay * envelope;
+  }
+}
+
+class Connection {
+  constructor(source, target) {
+    this.source=source;this.target=target;
+    this.weight=0.5+Math.random()*0.5;this.activity=0;
+    const dx=target.x-source.x,dy=target.y-source.y;
+    this.cpOffset=(Math.random()>0.5?1:-1)*(15+Math.random()*25);
+  }
+  update(){this.activity*=0.91;this.weight=Math.min(1,this.weight+0.0002);}
+}
+
+// ─── AUDIO ENGINE ────────────────────────────────────────────
+class AudioEngine {
+  constructor(){this.ctx=null;this.masterGain=null;this.activeVoices=0;this.maxVoices=14;}
+
+  async init() {
+    this.ctx = new (window.AudioContext||window.webkitAudioContext)();
+    this.compressor = this.ctx.createDynamicsCompressor();
+    this.compressor.threshold.value=-20;this.compressor.knee.value=10;
+    this.compressor.ratio.value=8;this.compressor.attack.value=0.005;this.compressor.release.value=0.1;
+    this.masterGain = this.ctx.createGain();
+    this.masterGain.gain.value = CFG.MASTER_VOLUME;
+    this.delayNode = this.ctx.createDelay(1);
+    this.delayNode.delayTime.value = 0.42;
+    const dFB=this.ctx.createGain();dFB.gain.value=0.3;
+    const dF=this.ctx.createBiquadFilter();dF.type='lowpass';dF.frequency.value=2000;
+    this.convolver = this.ctx.createConvolver();
+    this.convolver.buffer = this.createReverbIR();
+    const rG=this.ctx.createGain();rG.gain.value=0.55;
+    this.masterGain.connect(this.compressor);
+    this.compressor.connect(this.ctx.destination);
+    this.compressor.connect(this.delayNode);
+    this.delayNode.connect(dF);dF.connect(dFB);dFB.connect(this.delayNode);dF.connect(this.ctx.destination);
+    this.compressor.connect(this.convolver);this.convolver.connect(rG);rG.connect(this.ctx.destination);
+  }
+
+  createReverbIR() {
+    const rate=this.ctx.sampleRate,length=rate*CFG.REVERB_DECAY;
+    const ir=this.ctx.createBuffer(2,length,rate);
+    for(let ch=0;ch<2;ch++){const data=ir.getChannelData(ch);
+      for(let i=0;i<length;i++){
+        const t=i/length;const earlyRef=t<0.05?1.5:1;
+        data[i]=(Math.random()*2-1)*Math.pow(1-t,2)*earlyRef;
+    }}return ir;
+  }
+
+  playNote(node) {
+    if(!this.ctx||this.activeVoices>=this.maxVoices)return;
+    this.activeVoices++;
+    const now=this.ctx.currentTime;
+    const isLow=node.freq<200,isHigh=node.freq>600;
+    const duration=isLow?1.2+Math.random()*0.5:isHigh?0.4+Math.random()*0.3:0.7+Math.random()*0.4;
+    const vol=0.25+node.potential*0.35;
+
+    const osc1=this.ctx.createOscillator();osc1.type='sine';osc1.frequency.value=node.freq;
+    const osc2=this.ctx.createOscillator();osc2.type=isLow?'sine':'triangle';osc2.frequency.value=node.freq*2.002;
+    const osc3=this.ctx.createOscillator();osc3.type='sine';osc3.frequency.value=node.freq*0.999;
+    const osc4=this.ctx.createOscillator();osc4.type='sine';osc4.frequency.value=node.freq*0.5;
+
+    const vibrato=this.ctx.createOscillator();const vibG=this.ctx.createGain();
+    vibrato.type='sine';vibrato.frequency.value=4+Math.random()*2;
+    vibG.gain.setValueAtTime(0,now);
+    vibG.gain.linearRampToValueAtTime(0,now+duration*0.3);
+    vibG.gain.linearRampToValueAtTime(node.freq*0.008,now+duration*0.6);
+    vibrato.connect(vibG);vibG.connect(osc1.frequency);vibG.connect(osc3.frequency);
+
+    const g1=this.ctx.createGain(),g2=this.ctx.createGain(),g3=this.ctx.createGain(),g4=this.ctx.createGain();
+    const atk=isLow?0.08:isHigh?0.005:0.03;
+    const peak=now+atk,sus=now+duration*0.35,rel=now+duration;
+
+    g1.gain.setValueAtTime(0,now);g1.gain.linearRampToValueAtTime(vol*0.8,peak);
+    g1.gain.linearRampToValueAtTime(vol,sus);
+    g1.gain.exponentialRampToValueAtTime(vol*0.3,now+duration*0.7);
+    g1.gain.exponentialRampToValueAtTime(0.001,rel+0.3);
+
+    g2.gain.setValueAtTime(0,now);g2.gain.linearRampToValueAtTime(vol*0.2,now+0.01);
+    g2.gain.exponentialRampToValueAtTime(vol*0.06,now+duration*0.5);
+    g2.gain.exponentialRampToValueAtTime(0.001,rel);
+
+    g3.gain.setValueAtTime(0,now);g3.gain.linearRampToValueAtTime(vol*0.3,peak);
+    g3.gain.exponentialRampToValueAtTime(0.001,rel+0.2);
+
+    const subV=isHigh?0.02:isLow?vol*0.15:vol*0.08;
+    g4.gain.setValueAtTime(0,now);g4.gain.linearRampToValueAtTime(subV,now+0.1);
+    g4.gain.exponentialRampToValueAtTime(0.001,rel);
+
+    const flt=this.ctx.createBiquadFilter();flt.type='lowpass';
+    const fPeak=isHigh?node.freq*6:node.freq*5;
+    flt.frequency.setValueAtTime(node.freq*1.2,now);
+    flt.frequency.exponentialRampToValueAtTime(fPeak,peak);
+    flt.frequency.exponentialRampToValueAtTime(node.freq*2.5,now+duration*0.4);
+    flt.frequency.exponentialRampToValueAtTime(node.freq*1.2,rel);
+    flt.Q.value=isHigh?4:2.5;
+
+    const fLFO=this.ctx.createOscillator();const fLG=this.ctx.createGain();
+    fLFO.type='sine';fLFO.frequency.value=1.5+Math.random()*2;fLG.gain.value=node.freq*0.5;
+    fLFO.connect(fLG);fLG.connect(flt.frequency);
+
+    const pan=this.ctx.createStereoPanner();
+    pan.pan.value=((node.x/window.innerWidth)*2-1)*0.7;
+
+    osc1.connect(g1);osc2.connect(g2);osc3.connect(g3);osc4.connect(g4);
+    g1.connect(flt);g2.connect(flt);g3.connect(flt);g4.connect(flt);
+    flt.connect(pan);pan.connect(this.masterGain);
+
+    const end=rel+0.4;
+    osc1.start(now);osc2.start(now);osc3.start(now);osc4.start(now);
+    vibrato.start(now);fLFO.start(now);
+    osc1.stop(end);osc2.stop(end);osc3.stop(end);osc4.stop(end);
+    vibrato.stop(end);fLFO.stop(end);
+    osc1.onended=()=>{this.activeVoices--;};
+  }
+}
+
+// ─── RENDERER ────────────────────────────────────────────────
+class Renderer {
+  constructor() {
+    this.bgCanvas=document.getElementById('bg');
+    this.mainCanvas=document.getElementById('main');
+    this.bloomCanvas=document.getElementById('bloom');
+    this.bg=this.bgCanvas.getContext('2d');
+    this.ctx=this.mainCanvas.getContext('2d');
+    this.bloom=this.bloomCanvas.getContext('2d');
+    this.glowBuffer=document.createElement('canvas');
+    this.glowCtx=this.glowBuffer.getContext('2d');
+    this.resize();
+  }
+
+  resize() {
+    const dpr=window.devicePixelRatio||1;
+    const w=window.innerWidth,h=window.innerHeight;
+    for(const c of[this.bgCanvas,this.mainCanvas,this.bloomCanvas]){
+      c.width=w*dpr;c.height=h*dpr;c.style.width=w+'px';c.style.height=h+'px';
+    }
+    this.bg.setTransform(dpr,0,0,dpr,0,0);
+    this.ctx.setTransform(dpr,0,0,dpr,0,0);
+    const bs=CFG.BLOOM_SCALE;
+    this.glowBuffer.width=Math.floor(w*bs);this.glowBuffer.height=Math.floor(h*bs);
+    this.bloomCanvas.width=w*dpr;this.bloomCanvas.height=h*dpr;
+    this.bloom.setTransform(dpr,0,0,dpr,0,0);
+  }
+
+  drawBackground(time, globalEnergy) {
+    const ctx=this.bg;const w=window.innerWidth,h=window.innerHeight;
+    const nt=time*0.00003;const ep=Math.min(1,globalEnergy/CFG.GLOBAL_ENERGY_CAP);
+    const afbShift = audioFB.colorShift();
+
+    ctx.fillStyle='#020106';ctx.fillRect(0,0,w,h);
+    const step=14;
+    for(let x=0;x<w;x+=step){for(let y=0;y<h;y+=step){
+      const nx=x*0.003,ny=y*0.003;
+      const n1=noise2D(nx+nt,ny+nt*0.7);
+      const n2=noise2D(nx*2.1+100+nt*0.5,ny*2.1+100);
+      const n3=noise2D(nx*0.5+nt*1.2,ny*0.5+50);
+      const v=(n1+n2*0.5+n3*0.3)*0.5+0.5;if(v<0.3)continue;
+      const hue=260+n2*80+ep*40+Math.sin(nt*30+n1*3)*30+afbShift;
+      const sat=50+ep*30;
+      const alpha=(v-0.3)*0.07*(1+ep*0.8);
+      ctx.fillStyle=`hsla(${hue},${sat}%,35%,${alpha})`;ctx.fillRect(x,y,step,step);
+    }}
+    ctx.fillStyle='rgba(200,210,240,0.5)';
+    for(let i=0;i<140;i++){
+      const sx=((i*7919+1)%w),sy=((i*6271+3)%h);
+      const fl=0.3+0.7*(0.5+0.5*Math.sin(time*0.003+i*1.7));
+      ctx.globalAlpha=fl*0.6;ctx.beginPath();
+      ctx.arc(sx,sy,((i%3)===0?1.3:0.7)*fl,0,TAU);ctx.fill();
+    }ctx.globalAlpha=1;
+  }
+
+  clearMain() {
+    // audio feedback modulates trail persistence
+    const trailA = CFG.TRAIL_ALPHA / audioFB.trailMod();
+    this.ctx.fillStyle=`rgba(2,1,6,${trailA})`;
+    this.ctx.fillRect(0,0,window.innerWidth,window.innerHeight);
+  }
+
+  drawConnection(conn) {
+    const{source,target,activity,weight,cpOffset}=conn;
+    const alpha=0.025+activity*0.5+weight*0.015;if(alpha<0.02)return;
+    const ctx=this.ctx;
+    const mx=(source.x+target.x)/2,my=(source.y+target.y)/2;
+    const dx=target.x-source.x,dy=target.y-source.y,dist=Math.sqrt(dx*dx+dy*dy)||1;
+    const cpx=mx+(-dy/dist)*cpOffset*(1+activity*0.5);
+    const cpy=my+(dx/dist)*cpOffset*(1+activity*0.5);
+    ctx.beginPath();ctx.moveTo(source.x,source.y);ctx.quadraticCurveTo(cpx,cpy,target.x,target.y);
+    const hMix=(source.color.h+target.color.h)/2+audioFB.colorShift()*0.5;
+    const sMix=(source.color.s+target.color.s)/2;
+    ctx.strokeStyle=`hsla(${hMix},${sMix*0.6+activity*30}%,${45+activity*25}%,${alpha})`;
+    ctx.lineWidth=0.4+activity*2.5;ctx.stroke();
+    if(activity>0.25){
+      ctx.strokeStyle=`hsla(${hMix},${sMix}%,75%,${(activity-0.25)*0.6})`;
+      ctx.lineWidth=1+activity*2;ctx.stroke();
+    }
+    if(activity>0.12){
+      const pc=activity>0.5?3:activity>0.25?2:1;
+      for(let p=0;p<pc;p++){
+        const t=((1-activity)*0.9+p*0.15)%1;const mt=1-t;
+        const px=mt*mt*source.x+2*mt*t*cpx+t*t*target.x;
+        const py=mt*mt*source.y+2*mt*t*cpy+t*t*target.y;
+        const r=2+activity*4;
+        const grad=ctx.createRadialGradient(px,py,0,px,py,r);
+        grad.addColorStop(0,`hsla(${hMix},100%,85%,${activity*0.9})`);
+        grad.addColorStop(0.4,`hsla(${hMix},${sMix}%,65%,${activity*0.4})`);
+        grad.addColorStop(1,`hsla(${hMix},${sMix}%,55%,0)`);
+        ctx.beginPath();ctx.arc(px,py,r,0,TAU);ctx.fillStyle=grad;ctx.fill();
+      }
+    }
+  }
+
+  // ─── continuous wave ripples ───
+  drawWaves(nodes, now) {
+    const ctx = this.ctx;
+    const w = window.innerWidth, h = window.innerHeight;
+    const bMod = audioFB.bloomMod();
+
+    // for each active wave-emitting node, draw concentric wave rings
+    for (const node of nodes) {
+      if (node.waveAmplitude < 0.02) continue;
+
+      const elapsed = (now - node.waveOriginTime) * 0.001;
+      const waveFront = elapsed * CFG.WAVE_SPEED * 1000;
+      if (waveFront > CFG.WAVE_MAX_RADIUS) continue;
+
+      const color = node.color;
+      const hShift = audioFB.colorShift();
+
+      // draw continuous wave as series of thin arcs with varying opacity
+      // step through radius from center to wavefront
+      const stepR = 2.5;
+      const prevComposite = ctx.globalCompositeOperation;
+      ctx.globalCompositeOperation = 'lighter';
+
+      for (let r = 4; r < Math.min(waveFront, CFG.WAVE_MAX_RADIUS); r += stepR) {
+        const wave = node.getWaveAt(r, now);
+        if (Math.abs(wave) < 0.02) continue;
+
+        const absWave = Math.abs(wave);
+        const sign = wave > 0 ? 1 : 0;
+
+        // positive peaks are bright node color, negative peaks are shifted hue
+        const hue = sign ? color.h + hShift : (color.h + 40 + hShift) % 360;
+        const lightness = sign ? Math.min(90, color.l + absWave * 35) : color.l - 5;
+        const sat = Math.min(100, color.s * audioFB.satBoost());
+        const alpha = absWave * 0.35 * bMod;
+
+        const thickness = 1 + absWave * 3;
+
+        ctx.beginPath();
+        ctx.arc(node.x, node.y, r, 0, TAU);
+        ctx.strokeStyle = `hsla(${hue}, ${sat}%, ${lightness}%, ${alpha})`;
+        ctx.lineWidth = thickness;
+        ctx.stroke();
+      }
+
+      // soft glow at the wavefront
+      if (waveFront > 10 && waveFront < CFG.WAVE_MAX_RADIUS) {
+        const frontAlpha = node.waveAmplitude * 0.2 * bMod;
+        const grad = ctx.createRadialGradient(
+          node.x, node.y, Math.max(0, waveFront - 8),
+          node.x, node.y, waveFront + 8
+        );
+        grad.addColorStop(0, `hsla(${color.h + hShift}, ${color.s}%, ${color.l + 15}%, 0)`);
+        grad.addColorStop(0.5, `hsla(${color.h + hShift}, ${color.s}%, ${color.l + 20}%, ${frontAlpha})`);
+        grad.addColorStop(1, `hsla(${color.h + hShift}, ${color.s}%, ${color.l + 15}%, 0)`);
+        ctx.beginPath(); ctx.arc(node.x, node.y, waveFront + 8, 0, TAU);
+        ctx.fillStyle = grad; ctx.fill();
+      }
+
+      ctx.globalCompositeOperation = prevComposite;
+    }
+  }
+
+  drawNode(node) {
+    const ctx=this.ctx;
+    const{x,y,potential,glowIntensity,color,breathe}=node;
+    const intensity=potential*0.3+glowIntensity*0.7;
+    const bMod = audioFB.bloomMod();
+    const hShift = audioFB.colorShift();
+
+    // trail
+    for(const t of node.trail){if(t.a<0.03)continue;
+      ctx.beginPath();ctx.arc(t.x,t.y,1.2+t.a*2.5,0,TAU);
+      ctx.fillStyle=`hsla(${color.h+hShift},${color.s}%,${color.l}%,${t.a*0.25})`;ctx.fill();}
+
+    // GoL state indicator — alive nodes get extra corona
+    if (node.golState === 'alive') {
+      const coronaR = CFG.NODE_GLOW_RADIUS * 1.2 * breathe;
+      const grad = ctx.createRadialGradient(x, y, coronaR * 0.6, x, y, coronaR);
+      grad.addColorStop(0, `hsla(${(color.h+60+hShift)%360}, ${color.s}%, ${color.l+10}%, 0.06)`);
+      grad.addColorStop(1, `hsla(${(color.h+60+hShift)%360}, ${color.s}%, ${color.l}%, 0)`);
+      ctx.beginPath(); ctx.arc(x,y,coronaR,0,TAU); ctx.fillStyle=grad; ctx.fill();
+    }
+
+    // outer glow — psychedelic halo
+    const glowR=CFG.NODE_GLOW_RADIUS*(breathe+intensity*1.2)*bMod;
+    if(glowR>3){
+      const grad=ctx.createRadialGradient(x,y,0,x,y,glowR);
+      grad.addColorStop(0,`hsla(${color.h+hShift},${color.s}%,${color.l+20}%,${intensity*0.65})`);
+      grad.addColorStop(0.2,`hsla(${color.h+hShift},${color.s}%,${color.l+10}%,${intensity*0.35})`);
+      grad.addColorStop(0.45,`hsla(${(color.h+30+hShift)%360},${color.s}%,${color.l}%,${intensity*0.15})`);
+      grad.addColorStop(0.7,`hsla(${(color.h+60+hShift)%360},${color.s*0.6}%,${color.l-5}%,${intensity*0.05})`);
+      grad.addColorStop(1,`hsla(${color.h},${color.s}%,${color.l}%,0)`);
+      ctx.beginPath();ctx.arc(x,y,glowR,0,TAU);ctx.fillStyle=grad;ctx.fill();
+    }
+    // mid glow
+    const midR=CFG.NODE_BASE_RADIUS+10*(breathe*0.5+intensity*0.7);
+    const g2=ctx.createRadialGradient(x,y,0,x,y,midR);
+    g2.addColorStop(0,`hsla(${color.h+hShift},${Math.min(100,color.s+15)}%,${Math.min(92,color.l+intensity*40)}%,${0.45+intensity*0.45})`);
+    g2.addColorStop(1,`hsla(${color.h},${color.s}%,${color.l}%,0)`);
+    ctx.beginPath();ctx.arc(x,y,midR,0,TAU);ctx.fillStyle=g2;ctx.fill();
+    // core
+    const coreR=CFG.NODE_BASE_RADIUS+potential*2.5+glowIntensity*6;
+    ctx.beginPath();ctx.arc(x,y,coreR,0,TAU);
+    ctx.fillStyle=`hsla(${color.h+hShift},${color.s}%,${Math.min(97,color.l+glowIntensity*40)}%,${0.65+intensity*0.3})`;
+    ctx.fill();
+    // white-hot center
+    if(glowIntensity>0.35){
+      const wR=coreR*0.5;
+      const g3=ctx.createRadialGradient(x,y,0,x,y,wR+2);
+      g3.addColorStop(0,`rgba(255,255,255,${glowIntensity*0.9})`);
+      g3.addColorStop(0.4,`hsla(${color.h+hShift},50%,92%,${glowIntensity*0.6})`);
+      g3.addColorStop(1,`hsla(${color.h},${color.s}%,${color.l}%,0)`);
+      ctx.beginPath();ctx.arc(x,y,wR+2,0,TAU);ctx.fillStyle=g3;ctx.fill();
+    }
+    // dying nodes flicker
+    if (node.golState === 'dying') {
+      const flicker = Math.sin(performance.now() * 0.02 + node.id) * 0.5 + 0.5;
+      ctx.beginPath(); ctx.arc(x, y, coreR * 1.5, 0, TAU);
+      ctx.fillStyle = `hsla(${color.h}, ${color.s}%, ${color.l}%, ${flicker * 0.08})`;
+      ctx.fill();
+    }
+  }
+
+  drawParticles() {
+    const ctx=this.ctx;
+    for(const p of particles){if(!p.alive)continue;
+      const lr=p.life/p.maxLife;const alpha=lr*0.85;const r=p.size*(0.3+lr*0.7);
+      const grad=ctx.createRadialGradient(p.x,p.y,0,p.x,p.y,r*3.5);
+      grad.addColorStop(0,`hsla(${p.color.h},${p.color.s}%,${p.color.l}%,${alpha})`);
+      grad.addColorStop(1,`hsla(${p.color.h},${p.color.s}%,${p.color.l}%,0)`);
+      ctx.beginPath();ctx.arc(p.x,p.y,r*3.5,0,TAU);ctx.fillStyle=grad;ctx.fill();
+      ctx.beginPath();ctx.arc(p.x,p.y,r,0,TAU);
+      ctx.fillStyle=`hsla(${p.color.h},${p.color.s}%,${Math.min(95,p.color.l+20)}%,${alpha*0.9})`;
+      ctx.fill();}
+  }
+
+  drawBloom(nodes, connections) {
+    const gw=this.glowBuffer.width,gh=this.glowBuffer.height;
+    const bs=CFG.BLOOM_SCALE;const gctx=this.glowCtx;
+    const bMod = audioFB.bloomMod();
+
+    gctx.clearRect(0,0,gw,gh);gctx.save();gctx.scale(bs,bs);
+    for(const node of nodes){
+      const intensity=node.potential*0.3+node.glowIntensity*0.8;
+      if(intensity<0.05)continue;
+      const r=(20+intensity*50)*bMod;
+      const grad=gctx.createRadialGradient(node.x,node.y,0,node.x,node.y,r);
+      grad.addColorStop(0,`hsla(${node.color.h},${node.color.s}%,${node.color.l+25}%,${intensity*0.95})`);
+      grad.addColorStop(0.4,`hsla(${node.color.h},${node.color.s}%,${node.color.l+10}%,${intensity*0.4})`);
+      grad.addColorStop(1,`hsla(${node.color.h},${node.color.s}%,${node.color.l}%,0)`);
+      gctx.beginPath();gctx.arc(node.x,node.y,r,0,TAU);gctx.fillStyle=grad;gctx.fill();
+
+      // bloom the wave field
+      if (node.waveAmplitude > 0.1) {
+        const wfr = (performance.now() - node.waveOriginTime) * 0.001 * CFG.WAVE_SPEED * 1000;
+        if (wfr > 10 && wfr < CFG.WAVE_MAX_RADIUS) {
+          gctx.beginPath(); gctx.arc(node.x, node.y, wfr, 0, TAU);
+          gctx.strokeStyle = `hsla(${node.color.h}, ${node.color.s}%, 70%, ${node.waveAmplitude * 0.35})`;
+          gctx.lineWidth = 10 + node.waveAmplitude * 10;
+          gctx.stroke();
+        }
+      }
+    }
+    for(const conn of connections){if(conn.activity<0.15)continue;
+      gctx.beginPath();gctx.moveTo(conn.source.x,conn.source.y);gctx.lineTo(conn.target.x,conn.target.y);
+      const hM=(conn.source.color.h+conn.target.color.h)/2;
+      gctx.strokeStyle=`hsla(${hM},90%,70%,${conn.activity*0.6})`;
+      gctx.lineWidth=5+conn.activity*7;gctx.stroke();}
+    gctx.restore();
+
+    const bctx=this.bloom;const w=window.innerWidth,h=window.innerHeight;
+    bctx.clearRect(0,0,w,h);
+    bctx.globalCompositeOperation='lighter';
+    const alphaScale = Math.min(1.5, bMod);
+    bctx.filter='blur(8px)';bctx.globalAlpha=0.85*alphaScale;
+    bctx.drawImage(this.glowBuffer,0,0,gw,gh,0,0,w,h);
+    bctx.filter='blur(20px)';bctx.globalAlpha=0.6*alphaScale;
+    bctx.drawImage(this.glowBuffer,0,0,gw,gh,0,0,w,h);
+    bctx.filter='blur(45px)';bctx.globalAlpha=0.4*alphaScale;
+    bctx.drawImage(this.glowBuffer,0,0,gw,gh,0,0,w,h);
+    bctx.filter='blur(80px)';bctx.globalAlpha=0.2*alphaScale;
+    bctx.drawImage(this.glowBuffer,0,0,gw,gh,0,0,w,h);
+    bctx.filter='none';bctx.globalAlpha=1;
+    bctx.globalCompositeOperation='source-over';
+  }
+}
+
+// ─── MAIN ────────────────────────────────────────────────────
+class Synaptic {
+  constructor() {
+    this.renderer=new Renderer();
+    this.audio=new AudioEngine();
+    this.nodes=[];this.connections=[];
+    this.running=false;this.lastTime=0;
+    this.spontaneousTimer=0;this.waveTimer=0;
+    this.clusterTimer=0;this.roamTimer=0;
+    this.golTimer=0;
+    this.mouseDown=false;this.bgFrameCounter=0;
+    this.initNetwork();this.bindEvents();
+  }
+
+  initNetwork() {
+    const w=window.innerWidth,h=window.innerHeight,margin=80;
+    for(let i=0;i<CFG.NODE_COUNT;i++){
+      let x,y,ok,attempts=0;
+      do{x=margin+Math.random()*(w-margin*2);y=margin+Math.random()*(h-margin*2);ok=true;
+        for(const n of this.nodes){const dx=n.x-x,dy=n.y-y;
+          if(Math.sqrt(dx*dx+dy*dy)<50){ok=false;break;}}
+        attempts++;}while(!ok&&attempts<50);
+      this.nodes.push(new Node(x,y,i));
+    }
+    for(const node of this.nodes){
+      const neighbors=this.nodes.filter(n=>n!==node)
+        .map(n=>{const dx=n.x-node.x,dy=n.y-node.y;return{node:n,dist:Math.sqrt(dx*dx+dy*dy)};})
+        .filter(n=>n.dist<CFG.CONNECTION_RADIUS).sort((a,b)=>a.dist-b.dist)
+        .slice(0,CFG.MAX_CONNECTIONS);
+      for(const{node:target}of neighbors){
+        if(!this.connections.some(c=>(c.source===node&&c.target===target)||(c.source===target&&c.target===node))){
+          const conn=new Connection(node,target);this.connections.push(conn);
+          node.connections.push({target,get weight(){return conn.weight;},set weight(v){conn.weight=v;},
+            get activity(){return conn.activity;},set activity(v){conn.activity=v;},conn});
+          target.connections.push({target:node,get weight(){return conn.weight;},set weight(v){conn.weight=v;},
+            get activity(){return conn.activity;},set activity(v){conn.activity=v;},conn});
+        }
+      }
+    }
+  }
+
+  bindEvents() {
+    document.getElementById('start-btn').addEventListener('click',()=>this.start());
+    window.addEventListener('resize',()=>this.renderer.resize());
+    const top=document.getElementById('bloom');top.style.pointerEvents='auto';
+    top.addEventListener('mousedown',e=>{this.mouseDown=true;this.stimulateAt(e.clientX,e.clientY,0.5);});
+    top.addEventListener('mousemove',e=>{if(this.mouseDown)this.stimulateAt(e.clientX,e.clientY,0.15);});
+    top.addEventListener('mouseup',()=>{this.mouseDown=false;});
+    top.addEventListener('touchstart',e=>{e.preventDefault();this.stimulateAt(e.touches[0].clientX,e.touches[0].clientY,0.5);},{passive:false});
+    top.addEventListener('touchmove',e=>{e.preventDefault();this.stimulateAt(e.touches[0].clientX,e.touches[0].clientY,0.15);},{passive:false});
+  }
+
+  stimulateAt(x,y,strength) {
+    for(const node of this.nodes){
+      const dx=node.x-x,dy=node.y-y,dist=Math.sqrt(dx*dx+dy*dy);
+      if(dist<130)node.potential=Math.min(1,node.potential+strength*(1-dist/130));
+    }
+  }
+
+  async start() {
+    await this.audio.init();
+    document.getElementById('start-overlay').classList.add('hidden');
+    this.running=true;this.lastTime=performance.now();
+    for(let i=0;i<5;i++){
+      this.nodes[Math.floor(Math.random()*this.nodes.length)].potential=0.85+Math.random()*0.15;
+    }
+    requestAnimationFrame(t=>this.loop(t));
+  }
+
+  getGlobalEnergy(){let e=0;for(const n of this.nodes)e+=n.potential;return e;}
+
+  // ─── GAME OF LIFE TICK ───
+  tickGoL() {
+    // phase 1: compute next state for each node
+    for (const node of this.nodes) {
+      const activeN = node.activeNeighborCount;
+      const isActive = node.golState === 'alive' || node.golState === 'nascent';
+
+      if (!isActive) {
+        // birth: quiescent/dying node with right number of active neighbors comes alive
+        if (activeN >= CFG.GOL_BIRTH_MIN && activeN <= CFG.GOL_BIRTH_MAX) {
+          node.golNextState = 'nascent';
+        } else {
+          node.golNextState = 'quiescent';
+        }
+      } else {
+        // survival check
+        if (activeN >= CFG.GOL_SURVIVE_MIN && activeN <= CFG.GOL_SURVIVE_MAX) {
+          node.golNextState = 'alive';
+        } else if (activeN >= CFG.GOL_OVERCROWD) {
+          // overcrowding — suppress
+          node.golNextState = 'dying';
+        } else if (activeN < CFG.GOL_SURVIVE_MIN) {
+          // underpopulation
+          node.golNextState = 'dying';
+        } else {
+          node.golNextState = node.golState;
+        }
+      }
+    }
+
+    // phase 2: apply
+    for (const node of this.nodes) {
+      if (node.golNextState && node.golNextState !== node.golState) {
+        node.golState = node.golNextState;
+        node.golAge = 0;
+      }
+      node.golNextState = null;
+    }
+  }
+
+  updateAutonomous(time, dt, globalEnergy) {
+    const eR = globalEnergy / CFG.GLOBAL_ENERGY_CAP;
+
+    this.spontaneousTimer += dt;
+    if (this.spontaneousTimer > CFG.SPONTANEOUS_INTERVAL) {
+      this.spontaneousTimer = 0;
+      const sc = eR < 0.2 ? 3 : eR < 0.4 ? 2 : 1;
+      for (let i = 0; i < sc; i++) {
+        const node = this.nodes[Math.floor(Math.random() * this.nodes.length)];
+        if (!node.inRefractory(time))
+          node.potential = Math.min(1, node.potential + CFG.SPONTANEOUS_STRENGTH + Math.random() * 0.2);
+      }
+    }
+
+    this.waveTimer += dt;
+    if (this.waveTimer > CFG.WAVE_INTERVAL && eR < 0.5) {
+      this.waveTimer = 0;
+      const angle = Math.random() * TAU;
+      const cos = Math.cos(angle), sin = Math.sin(angle);
+      const sorted = [...this.nodes].sort((a, b) => (a.x*cos+a.y*sin)-(b.x*cos+b.y*sin));
+      const ws = 4 + Math.floor(Math.random() * 4);
+      for (let i = 0; i < ws && i < sorted.length; i++) {
+        if (!sorted[i].inRefractory(time))
+          sorted[i].pendingInputs.push({ strength: 0.6 + Math.random() * 0.3, arriveTime: time + i * 120 });
+      }
+    }
+
+    this.clusterTimer += dt;
+    if (this.clusterTimer > CFG.CLUSTER_INTERVAL && eR < 0.6) {
+      this.clusterTimer = 0;
+      const seed = this.nodes[Math.floor(Math.random() * this.nodes.length)];
+      seed.potential = Math.min(1, seed.potential + 0.7);
+      for (const conn of seed.connections) {
+        conn.target.pendingInputs.push({ strength: 0.4 + Math.random() * 0.2, arriveTime: time + 50 + Math.random() * 100 });
+      }
+    }
+
+    this.roamTimer += dt;
+    if (this.roamTimer > CFG.ROAMING_INTERVAL) { this.roamTimer = 0; this.startRoam(time); }
+    this.updateRoam(time);
+
+    // GoL tick
+    this.golTimer += dt;
+    if (this.golTimer > CFG.GOL_TICK_INTERVAL) {
+      this.golTimer = 0;
+      this.tickGoL();
+    }
+  }
+
+  startRoam(time) {
+    const w=window.innerWidth,h=window.innerHeight;
+    this.roamActive=true;this.roamStart=time;
+    this.roamDuration=2000+Math.random()*2000;
+    this.roamX0=Math.random()*w;this.roamY0=Math.random()*h;
+    this.roamX1=Math.random()*w;this.roamY1=Math.random()*h;
+  }
+
+  updateRoam(time) {
+    if(!this.roamActive)return;
+    const t=(time-this.roamStart)/this.roamDuration;
+    if(t>1){this.roamActive=false;return;}
+    const ease=t<0.5?2*t*t:1-Math.pow(-2*t+2,2)/2;
+    const rx=this.roamX0+(this.roamX1-this.roamX0)*ease;
+    const ry=this.roamY0+(this.roamY1-this.roamY0)*ease;
+    for(const node of this.nodes){
+      const dx=node.x-rx,dy=node.y-ry,dist=Math.sqrt(dx*dx+dy*dy);
+      if(dist<80&&!node.inRefractory(time))node.potential=Math.min(1,node.potential+0.03*(1-dist/80));
+    }
+  }
+
+  loop(time) {
+    if(!this.running)return;
+    requestAnimationFrame(t=>this.loop(t));
+    const dt=Math.min(time-this.lastTime,50);this.lastTime=time;
+    const globalEnergy=this.getGlobalEnergy();
+
+    this.updateAutonomous(time, dt, globalEnergy);
+
+    const firedThisFrame = [];
+    for(const node of this.nodes){
+      node.update(time,dt,globalEnergy);
+      if(node.fired){this.audio.playNote(node);firedThisFrame.push(node);}
+    }
+    for(const conn of this.connections)conn.update();
+
+    // update audio-visual feedback
+    audioFB.update(this.audio.activeVoices, this.audio.maxVoices, firedThisFrame);
+
+    for(let i=particles.length-1;i>=0;i--){
+      particles[i].update(dt);if(!particles[i].alive)particles.splice(i,1);
+    }
+
+    this.bgFrameCounter++;
+    if(this.bgFrameCounter%3===0)this.renderer.drawBackground(time,globalEnergy);
+
+    this.renderer.clearMain();
+    for(const conn of this.connections)this.renderer.drawConnection(conn);
+    this.renderer.drawWaves(this.nodes, time);
+    for(const node of this.nodes)this.renderer.drawNode(node);
+    this.renderer.drawParticles();
+    this.renderer.drawBloom(this.nodes, this.connections);
+  }
+}
+
+const app = new Synaptic();
+</script>
+</body>
+</html>
