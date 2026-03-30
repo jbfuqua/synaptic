@@ -41,7 +41,7 @@
 // ─── CONFIG ──────────────────────────────────────────────────
 const CFG = {
   NODE_COUNT: 48,
-  CONNECTION_RADIUS: 250,   // in world space
+  CONNECTION_RADIUS_FACTOR: 0.32, // * min(w,h)
   MAX_CONNECTIONS: 6,
   FIRE_THRESHOLD: 0.7,
   RESTING_POTENTIAL: 0.05,
@@ -57,23 +57,34 @@ const CFG = {
   REVERB_DECAY: 3.5,
   NOTE_DURATION: 0.8,
   MASTER_VOLUME: 0.14,
-  TRAIL_ALPHA: 0.03,
-  NODE_BASE_RADIUS: 3.5,
-  NODE_GLOW_RADIUS: 45,
-  BLOOM_SCALE: 0.3,
+  TRAIL_ALPHA: 0.015,
+  NODE_BASE_RADIUS: 2.5,
+  NODE_GLOW_RADIUS: 65,
+  BLOOM_SCALE: 0.25,
 
-  // 3D
-  FOCAL_LENGTH: 700,
-  Z_NEAR: 300, Z_FAR: 1100,
-  Z_MID: 700,
-  CAMERA_SWAY: 40,        // how much camera drifts
-  CAMERA_SWAY_SPEED: 0.15,
+  // 3D — orbiting camera + torus geometry
+  // these are scale factors relative to viewport, computed at init
+  FOCAL_LENGTH_FACTOR: 0.9,  // * min(w,h)
+  CAMERA_DIST_FACTOR: 0.7,   // * min(w,h)
+  CAMERA_ORBIT_SPEED: 0.06,
+  CAMERA_PITCH_AMP: 0.3,
+  CAMERA_PITCH_SPEED: 0.04,
+  CAMERA_BREATHE_FACTOR: 0.08, // * min(w,h)
+
+  TORUS_MAJOR_FACTOR: 0.25,  // * min(w,h)
+  TORUS_MINOR_FACTOR: 0.1,   // * min(w,h)
+  TORUS_SURFACE_PULL: 0.003,
+
+  // atmosphere
+  FOG_DENSITY: 0.0008,       // exponential fog
+  VIGNETTE_STRENGTH: 0.4,
+  DUST_COUNT: 60,             // ambient floating dust motes
 
   // wave ripples — bigger splashes
-  WAVE_SPEED: 0.12,
-  WAVE_WAVELENGTH: 22,
-  WAVE_DAMPING: 0.002,
-  WAVE_MAX_RADIUS: 200,
+  WAVE_SPEED: 0.11,
+  WAVE_WAVELENGTH: 28,
+  WAVE_DAMPING: 0.0018,
+  WAVE_MAX_RADIUS: 220,
 
   // game of life
   GOL_ACTIVE_THRESHOLD: 0.4,
@@ -242,30 +253,99 @@ const cycler = {
 const TAU=Math.PI*2;
 function midiToFreq(m){return 440*Math.pow(2,(m-69)/12);}
 
-// ─── 3D CAMERA ───────────────────────────────────────────────
+// ─── VIEWPORT-SCALED GEOMETRY ────────────────────────────────
+const geo = {
+  focalLength: 700, cameraDist: 550, cameraBreathe: 60,
+  torusMajorR: 200, torusMinorR: 80, zNear: 100, zFar: 1400,
+  scale: 1,
+
+  recalc() {
+    const s = Math.min(window.innerWidth, window.innerHeight);
+    this.scale = s / 800; // normalized to 800px baseline
+    this.focalLength = s * CFG.FOCAL_LENGTH_FACTOR;
+    this.cameraDist = s * CFG.CAMERA_DIST_FACTOR;
+    this.cameraBreathe = s * CFG.CAMERA_BREATHE_FACTOR;
+    this.torusMajorR = s * CFG.TORUS_MAJOR_FACTOR;
+    this.torusMinorR = s * CFG.TORUS_MINOR_FACTOR;
+    this.zNear = this.cameraDist * 0.15;
+    this.zFar = this.cameraDist * 2.5;
+  }
+};
+geo.recalc();
+window.addEventListener('resize', () => geo.recalc());
+
+// ─── 3D ORBITING CAMERA ─────────────────────────────────────
+function v3sub(a,b){return[a[0]-b[0],a[1]-b[1],a[2]-b[2]];}
+function v3cross(a,b){return[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];}
+function v3dot(a,b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];}
+function v3norm(a){const l=Math.sqrt(a[0]*a[0]+a[1]*a[1]+a[2]*a[2])||1;return[a[0]/l,a[1]/l,a[2]/l];}
+
 const camera = {
-  x: 0, y: 0, z: 0, // offset from center
+  pos:[0,0,0], fwd:[0,0,-1], right:[1,0,0], up:[0,1,0],
+
   update(time) {
-    const t = time * 0.001 * CFG.CAMERA_SWAY_SPEED;
-    this.x = Math.sin(t * 0.7) * CFG.CAMERA_SWAY;
-    this.y = Math.cos(t * 0.5) * CFG.CAMERA_SWAY * 0.6;
-    this.z = Math.sin(t * 0.3) * 60; // subtle z breathing
+    const t = time * 0.001;
+    const theta = t * CFG.CAMERA_ORBIT_SPEED;
+    const phi = Math.sin(t * CFG.CAMERA_PITCH_SPEED) * CFG.CAMERA_PITCH_AMP;
+    const dist = geo.cameraDist + Math.sin(t * 0.03) * geo.cameraBreathe;
+    const cp=Math.cos(phi),sp=Math.sin(phi),ct=Math.cos(theta),st=Math.sin(theta);
+    this.pos = [dist*cp*st, dist*sp, dist*cp*ct];
+    this.fwd = v3norm(v3sub([0,0,0], this.pos));
+    this.right = v3norm(v3cross(this.fwd, [0,1,0]));
+    this.up = v3cross(this.right, this.fwd);
   }
 };
 
 function project(wx, wy, wz) {
-  const cx = window.innerWidth / 2;
-  const cy = window.innerHeight / 2;
-  const rz = wz - camera.z;
-  const z = Math.max(50, rz);
-  const scale = CFG.FOCAL_LENGTH / z;
+  const rel = v3sub([wx,wy,wz], camera.pos);
+  const cx = v3dot(rel, camera.right);
+  const cy = v3dot(rel, camera.up);
+  const cz = v3dot(rel, camera.fwd);
+  if (cz < 20) return { sx:-9999, sy:-9999, scale:0.01, z:cz, depthFade:0 };
+  const scale = geo.focalLength / cz;
+  const hw = window.innerWidth/2, hh = window.innerHeight/2;
+  // exponential depth fog
+  const fog = Math.exp(-cz * CFG.FOG_DENSITY);
   return {
-    sx: cx + (wx - camera.x) * scale,
-    sy: cy + (wy - camera.y) * scale,
-    scale,
-    z: rz, // for sorting and depth effects
-    depthFade: Math.max(0, Math.min(1, 1 - (rz - CFG.Z_NEAR) / (CFG.Z_FAR - CFG.Z_NEAR))),
+    sx: hw + cx * scale,
+    sy: hh - cy * scale,
+    scale, z: cz,
+    depthFade: Math.max(0, Math.min(1, fog)),
   };
+}
+
+// ─── TORUS GEOMETRY ──────────────────────────────────────────
+function torusPoint(u, v) {
+  const R=geo.torusMajorR, r=geo.torusMinorR;
+  return [(R+r*Math.cos(v))*Math.cos(u), r*Math.sin(v), (R+r*Math.cos(v))*Math.sin(u)];
+}
+function torusNormal(u, v) {
+  return v3norm([Math.cos(v)*Math.cos(u), Math.sin(v), Math.cos(v)*Math.sin(u)]);
+}
+function closestOnTorus(wx, wy, wz) {
+  const R=geo.torusMajorR;
+  const u = Math.atan2(wz, wx);
+  const tubeCx=R*Math.cos(u), tubeCz=R*Math.sin(u);
+  const dx=wx-tubeCx, dy=wy, dz=wz-tubeCz;
+  const v = Math.atan2(dy, Math.sqrt(dx*dx+dz*dz)*Math.sign(dx*Math.cos(u)+dz*Math.sin(u)));
+  return { u, v, point: torusPoint(u, v) };
+}
+
+// ─── AMBIENT DUST PARTICLES ──────────────────────────────────
+const dust = [];
+function initDust() {
+  const R = geo.torusMajorR * 2;
+  for (let i = 0; i < CFG.DUST_COUNT; i++) {
+    dust.push({
+      wx: (Math.random()-0.5)*R*2,
+      wy: (Math.random()-0.5)*R,
+      wz: (Math.random()-0.5)*R*2,
+      size: 0.3 + Math.random() * 1,
+      drift: Math.random() * TAU,
+      speed: 0.01 + Math.random() * 0.02,
+      alpha: 0.1 + Math.random() * 0.2,
+    });
+  }
 }
 
 // ─── SIMPLEX NOISE ───────────────────────────────────────────
@@ -413,6 +493,8 @@ class Node {
     this.orbitAngle=Math.random()*TAU;
     this.orbitSpeed=(0.0003+Math.random()*0.0006)*(Math.random()>0.5?1:-1);
     this.homeX=wx;this.homeY=wy;this.homeZ=wz;
+    // torus surface parameters
+    this.torusU=0;this.torusV=0; // set during init
     this.waveOriginTime=-99999;this.waveAmplitude=0;
     this.golState='quiescent';this.golAge=0;this.golNextState=null;
     // projected cache (updated each frame)
@@ -432,9 +514,9 @@ class Node {
     this.sx=p.sx;this.sy=p.sy;this.sc=p.scale;this.depthFade=p.depthFade;this.projZ=p.z;
   }
 
-  // depth factor: 0 (far) to 1 (close)
+  // depth factor: 0 (far) to 1 (close), based on camera-space z
   get depthNorm(){
-    return Math.max(0,Math.min(1,(CFG.Z_FAR-this.wz)/(CFG.Z_FAR-CFG.Z_NEAR)));
+    return Math.max(0, Math.min(1, this.depthFade));
   }
 
   update(now,dt,globalEnergy){
@@ -454,51 +536,55 @@ class Node {
     this.waveAmplitude=Math.max(0,this.waveAmplitude-CFG.WAVE_DAMPING*dt);
     this.waveAmplitude*=(1+(audioFB.waveMod()-1)*0.02);
 
-    // 3D movement
+    // 3D movement — constrained to torus surface
     const timeS=now*0.001;const ns=0.002;
-    this.vx+=noise2D(this.wx*ns+this.noiseOffsetX+timeS*0.05,this.wy*ns+this.noiseOffsetY)*0.008;
-    this.vy+=noise2D(this.wx*ns+this.noiseOffsetX+100,this.wy*ns+this.noiseOffsetY+timeS*0.05)*0.008;
-    this.vz+=noise2D(this.wz*ns*0.5+this.noiseOffsetX+200,timeS*0.03)*0.003;
 
+    // flow along torus surface via noise
+    this.vx+=noise2D(this.wx*ns+this.noiseOffsetX+timeS*0.05,this.wy*ns+this.noiseOffsetY)*0.006;
+    this.vy+=noise2D(this.wx*ns+this.noiseOffsetX+100,this.wy*ns+this.noiseOffsetY+timeS*0.05)*0.006;
+    this.vz+=noise2D(this.wz*ns*0.5+this.noiseOffsetX+200,timeS*0.03)*0.006;
+
+    // orbit home along torus surface
     this.orbitAngle+=this.orbitSpeed*dt;
-    const orbR=30+20*Math.sin(timeS*0.1+this.pulsePhase);
-    this.vx+=(this.homeX+Math.cos(this.orbitAngle)*orbR-this.wx)*0.0004;
-    this.vy+=(this.homeY+Math.sin(this.orbitAngle)*orbR-this.wy)*0.0004;
-    this.vz+=(this.homeZ-this.wz)*0.0003; // gentle z homing
+    const orbR=15+10*Math.sin(timeS*0.1+this.pulsePhase);
+    this.vx+=(this.homeX+Math.cos(this.orbitAngle)*orbR*0.3-this.wx)*0.0003;
+    this.vy+=(this.homeY+Math.sin(this.orbitAngle)*orbR*0.3-this.wy)*0.0003;
+    this.vz+=(this.homeZ-this.wz)*0.0003;
 
-    this.homeX+=Math.sin(timeS*0.03+this.id*0.5)*0.05;
-    this.homeY+=Math.cos(timeS*0.025+this.id*0.7)*0.05;
-    this.homeZ+=Math.sin(timeS*0.02+this.id*0.3)*0.02;
-    this.homeZ=Math.max(CFG.Z_NEAR+50,Math.min(CFG.Z_FAR-50,this.homeZ));
-
+    // neighbor attraction/repulsion
     for(const conn of this.connections){
       const o=conn.target;
       const dx=o.wx-this.wx,dy=o.wy-this.wy,dz=o.wz-this.wz;
       const dist=Math.sqrt(dx*dx+dy*dy+dz*dz);
       if(o.glowIntensity>0.3&&dist>30){
-        const f=0.006*o.glowIntensity/dist;
-        this.vx+=dx*f;this.vy+=dy*f;this.vz+=dz*f*0.3;
+        const f=0.005*o.glowIntensity/dist;
+        this.vx+=dx*f;this.vy+=dy*f;this.vz+=dz*f;
       }
-      if(dist<40&&dist>0){const f=0.02/dist;this.vx-=dx*f;this.vy-=dy*f;this.vz-=dz*f*0.3;}
+      if(dist<35&&dist>0){const f=0.015/dist;this.vx-=dx*f;this.vy-=dy*f;this.vz-=dz*f;}
     }
+
+    // firing burst
     if(this.glowIntensity>0.8){
-      const ba=Math.random()*TAU;
-      this.vx+=Math.cos(ba)*0.3*this.glowIntensity;
-      this.vy+=Math.sin(ba)*0.3*this.glowIntensity;
-      this.vz+=(Math.random()-0.5)*0.15*this.glowIntensity;
+      // burst outward along torus normal
+      const norm=torusNormal(this.torusU,this.torusV);
+      const burst=0.2*this.glowIntensity;
+      this.vx+=norm[0]*burst;this.vy+=norm[1]*burst;this.vz+=norm[2]*burst;
     }
 
-    // world boundaries (x,y relative to center, z absolute)
-    const hw=window.innerWidth*0.6,hh=window.innerHeight*0.6;
-    if(this.wx<-hw)this.vx+=0.01;if(this.wx>hw)this.vx-=0.01;
-    if(this.wy<-hh)this.vy+=0.01;if(this.wy>hh)this.vy-=0.01;
-    if(this.wz<CFG.Z_NEAR+30)this.vz+=0.005;
-    if(this.wz>CFG.Z_FAR-30)this.vz-=0.005;
-
-    this.vx*=0.993;this.vy*=0.993;this.vz*=0.99;
+    // damping
+    this.vx*=0.992;this.vy*=0.992;this.vz*=0.992;
     const speed=Math.sqrt(this.vx*this.vx+this.vy*this.vy+this.vz*this.vz);
-    if(speed>2.5){const f=2.5/speed;this.vx*=f;this.vy*=f;this.vz*=f;}
+    if(speed>2){const f=2/speed;this.vx*=f;this.vy*=f;this.vz*=f;}
     this.wx+=this.vx;this.wy+=this.vy;this.wz+=this.vz;
+
+    // pull back toward torus surface
+    const closest=closestOnTorus(this.wx,this.wy,this.wz);
+    const sp=closest.point;
+    const pull=CFG.TORUS_SURFACE_PULL*dt;
+    this.wx+=(sp[0]-this.wx)*pull;
+    this.wy+=(sp[1]-this.wy)*pull;
+    this.wz+=(sp[2]-this.wz)*pull;
+    this.torusU=closest.u;this.torusV=closest.v;
 
     // trail (in screen space, captured after projection)
     this.project();
@@ -673,20 +759,56 @@ class Renderer{
     const ctx=this.bg;const w=window.innerWidth,h=window.innerHeight;
     const nt=time*0.00003;const ep=Math.min(1,globalEnergy/CFG.GLOBAL_ENERGY_CAP);
     const afbShift=audioFB.colorShift();
-    ctx.fillStyle='#020106';ctx.fillRect(0,0,w,h);
-    const step=14;
+
+    // deep space
+    ctx.fillStyle='#010104';ctx.fillRect(0,0,w,h);
+
+    // richer nebula — two layers at different scales
+    const step=12;
     for(let x=0;x<w;x+=step){for(let y=0;y<h;y+=step){
       const nx=x*0.003,ny=y*0.003;
-      const n1=noise2D(nx+nt,ny+nt*0.7),n2=noise2D(nx*2.1+100+nt*0.5,ny*2.1+100);
+      const n1=noise2D(nx+nt,ny+nt*0.7);
+      const n2=noise2D(nx*2.1+100+nt*0.5,ny*2.1+100);
       const n3=noise2D(nx*0.5+nt*1.2,ny*0.5+50);
-      const v=(n1+n2*0.5+n3*0.3)*0.5+0.5;if(v<0.3)continue;
-      ctx.fillStyle=`hsla(${260+n2*80+ep*40+Math.sin(nt*30+n1*3)*30+afbShift},${50+ep*30}%,35%,${(v-0.3)*0.07*(1+ep*0.8)})`;
+      const n4=noise2D(nx*1.5+nt*0.3+200,ny*1.5-nt*0.4+200); // second layer
+      const v=(n1+n2*0.5+n3*0.3+n4*0.3)*0.4+0.5;
+      if(v<0.25)continue;
+      const hue=260+n2*80+ep*40+Math.sin(nt*30+n1*3)*30+afbShift+n4*40;
+      const sat=40+ep*35+n4*15;
+      const lum=25+n3*10;
+      const alpha=(v-0.25)*0.09*(1+ep*0.8);
+      ctx.fillStyle=`hsla(${hue},${sat}%,${lum}%,${alpha})`;
       ctx.fillRect(x,y,step,step);
     }}
-    ctx.fillStyle='rgba(200,210,240,0.5)';
-    for(let i=0;i<140;i++){const sx=((i*7919+1)%w),sy=((i*6271+3)%h);
-      const fl=0.3+0.7*(0.5+0.5*Math.sin(time*0.003+i*1.7));
-      ctx.globalAlpha=fl*0.6;ctx.beginPath();ctx.arc(sx,sy,((i%3)===0?1.3:0.7)*fl,0,TAU);ctx.fill();}
+
+    // stars — more, subtler
+    for(let i=0;i<200;i++){
+      const sx=((i*7919+1)%w),sy=((i*6271+3)%h);
+      const fl=0.3+0.7*(0.5+0.5*Math.sin(time*0.002+i*2.3));
+      const sz=((i%5)===0?1.5:(i%3)===0?1:0.5)*fl;
+      ctx.globalAlpha=fl*0.4;
+      ctx.fillStyle=i%7===0?'rgba(180,200,255,0.6)':'rgba(220,220,240,0.5)';
+      ctx.beginPath();ctx.arc(sx,sy,sz,0,TAU);ctx.fill();
+    }
+
+    // ambient dust motes
+    for(const d of dust){
+      d.wx+=Math.sin(d.drift+time*0.0003)*d.speed;
+      d.wy+=Math.cos(d.drift*1.3+time*0.0002)*d.speed*0.5;
+      d.wz+=Math.sin(d.drift*0.7+time*0.00025)*d.speed;
+      const p=project(d.wx,d.wy,d.wz);
+      if(p.depthFade<0.02||p.z<20)continue;
+      const r=d.size*p.scale*geo.scale;
+      ctx.globalAlpha=d.alpha*p.depthFade;
+      ctx.fillStyle='rgba(150,160,200,0.5)';
+      ctx.beginPath();ctx.arc(p.sx,p.sy,r,0,TAU);ctx.fill();
+    }
+
+    // vignette
+    const vg=ctx.createRadialGradient(w/2,h/2,Math.min(w,h)*0.3,w/2,h/2,Math.max(w,h)*0.75);
+    vg.addColorStop(0,'rgba(1,1,4,0)');
+    vg.addColorStop(1,`rgba(1,1,4,${CFG.VIGNETTE_STRENGTH})`);
+    ctx.globalAlpha=1;ctx.fillStyle=vg;ctx.fillRect(0,0,w,h);
     ctx.globalAlpha=1;
   }
 
@@ -698,10 +820,10 @@ class Renderer{
 
   drawConnection(conn){
     const{source:s,target:t,activity,weight,cpOffset}=conn;
-    const alpha=(0.025+activity*0.5+weight*0.015)*Math.min(s.depthFade,t.depthFade);
-    if(alpha<0.015)return;
+    const df=Math.min(s.depthFade,t.depthFade);
+    const alpha=(0.015+activity*0.3+weight*0.01)*df;
+    if(alpha<0.01)return;
     const ctx=this.ctx;
-    // projected midpoint and control point
     const mx=(s.sx+t.sx)/2,my=(s.sy+t.sy)/2;
     const dx=t.sx-s.sx,dy=t.sy-s.sy,dist=Math.sqrt(dx*dx+dy*dy)||1;
     const avgSc=(s.sc+t.sc)/2;
@@ -710,18 +832,22 @@ class Renderer{
     ctx.beginPath();ctx.moveTo(s.sx,s.sy);ctx.quadraticCurveTo(cpx,cpy,t.sx,t.sy);
     const hMix=(s.color.h+t.color.h)/2+audioFB.colorShift()*0.5;
     const sMix=(s.color.s+t.color.s)/2;
-    ctx.strokeStyle=`hsla(${hMix},${sMix*0.6+activity*30}%,${45+activity*25}%,${alpha})`;
-    ctx.lineWidth=(0.4+activity*2.5)*avgSc;ctx.stroke();
-    if(activity>0.25){ctx.strokeStyle=`hsla(${hMix},${sMix}%,75%,${(activity-0.25)*0.6*Math.min(s.depthFade,t.depthFade)})`;
-      ctx.lineWidth=(1+activity*2)*avgSc;ctx.stroke();}
-    if(activity>0.12){
-      const pc=activity>0.5?3:activity>0.25?2:1;
-      for(let p=0;p<pc;p++){const tt=((1-activity)*0.9+p*0.15)%1;const mt=1-tt;
+    // softer base line
+    ctx.strokeStyle=`hsla(${hMix},${sMix*0.4+activity*25}%,${40+activity*20}%,${alpha*0.7})`;
+    ctx.lineWidth=(0.3+activity*2)*avgSc;ctx.lineCap='round';ctx.stroke();
+    // diffuse glow line on top
+    if(activity>0.1){
+      ctx.strokeStyle=`hsla(${hMix},${sMix*0.6}%,${55+activity*20}%,${activity*0.2*df})`;
+      ctx.lineWidth=(1.5+activity*4)*avgSc;ctx.stroke();}
+    // softer energy orbs
+    if(activity>0.15){
+      const pc=activity>0.5?2:1;
+      for(let p=0;p<pc;p++){const tt=((1-activity)*0.9+p*0.2)%1;const mt=1-tt;
         const px=mt*mt*s.sx+2*mt*tt*cpx+tt*tt*t.sx;const py=mt*mt*s.sy+2*mt*tt*cpy+tt*tt*t.sy;
-        const r=(2+activity*4)*avgSc;
+        const r=(3+activity*5)*avgSc;
         const grad=ctx.createRadialGradient(px,py,0,px,py,r);
-        grad.addColorStop(0,`hsla(${hMix},100%,85%,${activity*0.9})`);
-        grad.addColorStop(0.4,`hsla(${hMix},${sMix}%,65%,${activity*0.4})`);
+        grad.addColorStop(0,`hsla(${hMix},${sMix}%,80%,${activity*0.5*df})`);
+        grad.addColorStop(0.3,`hsla(${hMix},${sMix}%,65%,${activity*0.15*df})`);
         grad.addColorStop(1,`hsla(${hMix},${sMix}%,55%,0)`);
         ctx.beginPath();ctx.arc(px,py,r,0,TAU);ctx.fillStyle=grad;ctx.fill();}
     }
@@ -745,11 +871,11 @@ class Renderer{
         const hue=sign?color.h+hShift:(color.h+40+hShift)%360;
         const lightness=sign?Math.min(90,color.l+absW*35):color.l-5;
         const sat=Math.min(100,color.s*audioFB.satBoost());
-        const alpha=absW*0.35*bMod*depthFade;
-        const screenR=r*sc; // perspective-scaled radius
+        const alpha=absW*0.25*bMod*depthFade;
+        const screenR=r*sc;
         ctx.beginPath();ctx.arc(sx,sy,screenR,0,TAU);
         ctx.strokeStyle=`hsla(${hue},${sat}%,${lightness}%,${alpha})`;
-        ctx.lineWidth=(1+absW*3)*sc;ctx.stroke();
+        ctx.lineWidth=(1.5+absW*4)*sc;ctx.stroke();
       }
       if(waveFront>10&&waveFront<CFG.WAVE_MAX_RADIUS){
         const screenWF=waveFront*sc;
@@ -772,51 +898,54 @@ class Renderer{
     const bMod=audioFB.bloomMod();const hShift=audioFB.colorShift();
     const df=depthFade; // alpha multiplier for depth
 
-    // trail
-    for(const t of node.trail){if(t.a<0.03)continue;
-      ctx.beginPath();ctx.arc(t.x,t.y,(1.2+t.a*2.5)*(t.sc||sc),0,TAU);
-      ctx.fillStyle=`hsla(${color.h+hShift},${color.s}%,${color.l}%,${t.a*0.25*df})`;ctx.fill();}
+    // trail — softer, wider
+    for(const t of node.trail){if(t.a<0.02)continue;
+      const tr=(2+t.a*4)*(t.sc||sc);
+      const tg=ctx.createRadialGradient(t.x,t.y,0,t.x,t.y,tr);
+      tg.addColorStop(0,`hsla(${color.h+hShift},${color.s}%,${color.l}%,${t.a*0.18*df})`);
+      tg.addColorStop(1,`hsla(${color.h+hShift},${color.s}%,${color.l}%,0)`);
+      ctx.beginPath();ctx.arc(t.x,t.y,tr,0,TAU);ctx.fillStyle=tg;ctx.fill();}
 
-    // GoL alive corona
+    // GoL alive corona — wider
     if(node.golState==='alive'){
-      const cR=CFG.NODE_GLOW_RADIUS*1.2*breathe*sc;
-      const grad=ctx.createRadialGradient(x,y,cR*0.6,x,y,cR);
-      grad.addColorStop(0,`hsla(${(color.h+60+hShift)%360},${color.s}%,${color.l+10}%,${0.06*df})`);
+      const cR=CFG.NODE_GLOW_RADIUS*1.5*breathe*sc;
+      const grad=ctx.createRadialGradient(x,y,cR*0.3,x,y,cR);
+      grad.addColorStop(0,`hsla(${(color.h+60+hShift)%360},${color.s}%,${color.l+10}%,${0.05*df})`);
       grad.addColorStop(1,`hsla(${(color.h+60+hShift)%360},${color.s}%,${color.l}%,0)`);
       ctx.beginPath();ctx.arc(x,y,cR,0,TAU);ctx.fillStyle=grad;ctx.fill();}
 
-    // outer glow — scaled by depth
-    const glowR=CFG.NODE_GLOW_RADIUS*(breathe+intensity*1.2)*bMod*sc;
+    // outer glow — much wider, softer falloff
+    const glowR=CFG.NODE_GLOW_RADIUS*(breathe+intensity*1.5)*bMod*sc;
     if(glowR>2){
       const grad=ctx.createRadialGradient(x,y,0,x,y,glowR);
-      grad.addColorStop(0,`hsla(${color.h+hShift},${color.s}%,${color.l+20}%,${intensity*0.65*df})`);
-      grad.addColorStop(0.2,`hsla(${color.h+hShift},${color.s}%,${color.l+10}%,${intensity*0.35*df})`);
-      grad.addColorStop(0.45,`hsla(${(color.h+30+hShift)%360},${color.s}%,${color.l}%,${intensity*0.15*df})`);
-      grad.addColorStop(0.7,`hsla(${(color.h+60+hShift)%360},${color.s*0.6}%,${color.l-5}%,${intensity*0.05*df})`);
+      grad.addColorStop(0,`hsla(${color.h+hShift},${color.s}%,${color.l+15}%,${intensity*0.4*df})`);
+      grad.addColorStop(0.15,`hsla(${color.h+hShift},${color.s}%,${color.l+8}%,${intensity*0.25*df})`);
+      grad.addColorStop(0.35,`hsla(${(color.h+25+hShift)%360},${color.s*0.8}%,${color.l}%,${intensity*0.12*df})`);
+      grad.addColorStop(0.6,`hsla(${(color.h+50+hShift)%360},${color.s*0.5}%,${color.l-5}%,${intensity*0.04*df})`);
       grad.addColorStop(1,`hsla(${color.h},${color.s}%,${color.l}%,0)`);
       ctx.beginPath();ctx.arc(x,y,glowR,0,TAU);ctx.fillStyle=grad;ctx.fill();}
 
-    // mid glow
-    const midR=(CFG.NODE_BASE_RADIUS+10*(breathe*0.5+intensity*0.7))*sc;
+    // mid glow — wider
+    const midR=(CFG.NODE_BASE_RADIUS+14*(breathe*0.5+intensity*0.8))*sc;
     const g2=ctx.createRadialGradient(x,y,0,x,y,midR);
-    g2.addColorStop(0,`hsla(${color.h+hShift},${Math.min(100,color.s+15)}%,${Math.min(92,color.l+intensity*40)}%,${(0.45+intensity*0.45)*df})`);
+    g2.addColorStop(0,`hsla(${color.h+hShift},${Math.min(100,color.s+10)}%,${Math.min(88,color.l+intensity*30)}%,${(0.3+intensity*0.35)*df})`);
     g2.addColorStop(1,`hsla(${color.h},${color.s}%,${color.l}%,0)`);
     ctx.beginPath();ctx.arc(x,y,midR,0,TAU);ctx.fillStyle=g2;ctx.fill();
 
-    // core
-    const coreR=(CFG.NODE_BASE_RADIUS+potential*2.5+glowIntensity*6)*sc;
+    // core — smaller, softer
+    const coreR=(CFG.NODE_BASE_RADIUS+potential*1.5+glowIntensity*4)*sc;
     ctx.beginPath();ctx.arc(x,y,coreR,0,TAU);
-    ctx.fillStyle=`hsla(${color.h+hShift},${color.s}%,${Math.min(97,color.l+glowIntensity*40)}%,${(0.65+intensity*0.3)*df})`;
+    ctx.fillStyle=`hsla(${color.h+hShift},${color.s}%,${Math.min(92,color.l+glowIntensity*30)}%,${(0.5+intensity*0.25)*df})`;
     ctx.fill();
 
-    // white-hot
-    if(glowIntensity>0.35){
-      const wR=coreR*0.5;
-      const g3=ctx.createRadialGradient(x,y,0,x,y,wR+2*sc);
-      g3.addColorStop(0,`rgba(255,255,255,${glowIntensity*0.9*df})`);
-      g3.addColorStop(0.4,`hsla(${color.h+hShift},50%,92%,${glowIntensity*0.6*df})`);
+    // white-hot — gentler
+    if(glowIntensity>0.4){
+      const wR=coreR*0.6;
+      const g3=ctx.createRadialGradient(x,y,0,x,y,wR+3*sc);
+      g3.addColorStop(0,`rgba(255,255,255,${glowIntensity*0.6*df})`);
+      g3.addColorStop(0.3,`hsla(${color.h+hShift},40%,90%,${glowIntensity*0.3*df})`);
       g3.addColorStop(1,`hsla(${color.h},${color.s}%,${color.l}%,0)`);
-      ctx.beginPath();ctx.arc(x,y,wR+2*sc,0,TAU);ctx.fillStyle=g3;ctx.fill();}
+      ctx.beginPath();ctx.arc(x,y,wR+3*sc,0,TAU);ctx.fillStyle=g3;ctx.fill();}
 
     // dying flicker
     if(node.golState==='dying'){
@@ -893,10 +1022,11 @@ class Renderer{
     const bctx=this.bloom;const w=window.innerWidth,h=window.innerHeight;
     bctx.clearRect(0,0,w,h);bctx.globalCompositeOperation='lighter';
     const aS=Math.min(1.5,bMod);
-    bctx.filter='blur(8px)';bctx.globalAlpha=0.85*aS;bctx.drawImage(this.glowBuffer,0,0,gw,gh,0,0,w,h);
-    bctx.filter='blur(20px)';bctx.globalAlpha=0.6*aS;bctx.drawImage(this.glowBuffer,0,0,gw,gh,0,0,w,h);
-    bctx.filter='blur(45px)';bctx.globalAlpha=0.4*aS;bctx.drawImage(this.glowBuffer,0,0,gw,gh,0,0,w,h);
-    bctx.filter='blur(80px)';bctx.globalAlpha=0.2*aS;bctx.drawImage(this.glowBuffer,0,0,gw,gh,0,0,w,h);
+    // more diffuse bloom — less tight, more wide/ultra-wide
+    bctx.filter='blur(12px)';bctx.globalAlpha=0.5*aS;bctx.drawImage(this.glowBuffer,0,0,gw,gh,0,0,w,h);
+    bctx.filter='blur(30px)';bctx.globalAlpha=0.5*aS;bctx.drawImage(this.glowBuffer,0,0,gw,gh,0,0,w,h);
+    bctx.filter='blur(60px)';bctx.globalAlpha=0.4*aS;bctx.drawImage(this.glowBuffer,0,0,gw,gh,0,0,w,h);
+    bctx.filter='blur(110px)';bctx.globalAlpha=0.25*aS;bctx.drawImage(this.glowBuffer,0,0,gw,gh,0,0,w,h);
     bctx.filter='none';bctx.globalAlpha=1;bctx.globalCompositeOperation='source-over';
   }
 }
@@ -912,27 +1042,27 @@ class Synaptic{
   }
 
   initNetwork(){
-    const hw=window.innerWidth*0.5,hh=window.innerHeight*0.5;
+    // distribute nodes on torus surface
+    // use golden-angle-like spacing for even distribution
+    const goldenAngle = Math.PI * (3 - Math.sqrt(5));
     for(let i=0;i<CFG.NODE_COUNT;i++){
-      let wx,wy,wz,ok,attempts=0;
-      do{
-        wx=(Math.random()-0.5)*hw*1.4;
-        wy=(Math.random()-0.5)*hh*1.4;
-        wz=CFG.Z_NEAR+80+Math.random()*(CFG.Z_FAR-CFG.Z_NEAR-160);
-        ok=true;
-        for(const n of this.nodes){
-          const dx=n.wx-wx,dy=n.wy-wy,dz=n.wz-wz;
-          if(Math.sqrt(dx*dx+dy*dy+dz*dz)<55){ok=false;break;}}
-        attempts++;
-      }while(!ok&&attempts<50);
-      this.nodes.push(new Node(wx,wy,wz,i));
+      const u = (i * goldenAngle * 2.3) % TAU; // around major circle
+      const v = (i * goldenAngle) % TAU;        // around tube
+      // add slight randomization
+      const ru = u + (Math.random()-0.5)*0.4;
+      const rv = v + (Math.random()-0.5)*0.4;
+      const pt = torusPoint(ru, rv);
+      const node = new Node(pt[0], pt[1], pt[2], i);
+      node.torusU = ru; node.torusV = rv;
+      node.homeX = pt[0]; node.homeY = pt[1]; node.homeZ = pt[2];
+      this.nodes.push(node);
     }
     // connections based on 3D distance
     for(const node of this.nodes){
       const neighbors=this.nodes.filter(n=>n!==node)
         .map(n=>{const dx=n.wx-node.wx,dy=n.wy-node.wy,dz=n.wz-node.wz;
           return{node:n,dist:Math.sqrt(dx*dx+dy*dy+dz*dz)};})
-        .filter(n=>n.dist<CFG.CONNECTION_RADIUS).sort((a,b)=>a.dist-b.dist)
+        .filter(n=>n.dist<Math.min(window.innerWidth,window.innerHeight)*CFG.CONNECTION_RADIUS_FACTOR).sort((a,b)=>a.dist-b.dist)
         .slice(0,CFG.MAX_CONNECTIONS);
       for(const{node:target}of neighbors){
         if(!this.connections.some(c=>(c.source===node&&c.target===target)||(c.source===target&&c.target===node))){
@@ -967,6 +1097,7 @@ class Synaptic{
 
   async start(){
     await this.audio.init();
+    initDust();
     document.getElementById('start-overlay').classList.add('hidden');
     this.running=true;this.lastTime=performance.now();
     for(let i=0;i<5;i++)this.nodes[Math.floor(Math.random()*this.nodes.length)].potential=0.85+Math.random()*0.15;
@@ -1015,10 +1146,11 @@ class Synaptic{
   }
 
   startRoam(time){
-    const hw=window.innerWidth*0.5,hh=window.innerHeight*0.5;
     this.roamActive=true;this.roamStart=time;this.roamDuration=2000+Math.random()*2000;
-    this.roamX0=(Math.random()-0.5)*hw;this.roamY0=(Math.random()-0.5)*hh;
-    this.roamX1=(Math.random()-0.5)*hw;this.roamY1=(Math.random()-0.5)*hh;
+    // roam along the torus surface
+    const u0=Math.random()*TAU,v0=Math.random()*TAU;
+    const u1=Math.random()*TAU,v1=Math.random()*TAU;
+    this.roamPt0=torusPoint(u0,v0);this.roamPt1=torusPoint(u1,v1);
   }
 
   updateRoam(time){
@@ -1026,10 +1158,11 @@ class Synaptic{
     const t=(time-this.roamStart)/this.roamDuration;
     if(t>1){this.roamActive=false;return;}
     const ease=t<0.5?2*t*t:1-Math.pow(-2*t+2,2)/2;
-    const rx=this.roamX0+(this.roamX1-this.roamX0)*ease;
-    const ry=this.roamY0+(this.roamY1-this.roamY0)*ease;
+    const rx=this.roamPt0[0]+(this.roamPt1[0]-this.roamPt0[0])*ease;
+    const ry=this.roamPt0[1]+(this.roamPt1[1]-this.roamPt0[1])*ease;
+    const rz=this.roamPt0[2]+(this.roamPt1[2]-this.roamPt0[2])*ease;
     for(const node of this.nodes){
-      const dx=node.wx-rx,dy=node.wy-ry;const dist=Math.sqrt(dx*dx+dy*dy);
+      const dx=node.wx-rx,dy=node.wy-ry,dz=node.wz-rz;const dist=Math.sqrt(dx*dx+dy*dy+dz*dz);
       if(dist<100&&!node.inRefractory(time))node.potential=Math.min(1,node.potential+0.03*(1-dist/100));}
   }
 
@@ -1056,9 +1189,10 @@ class Synaptic{
     for(let i=particles.length-1;i>=0;i--){particles[i].update(dt);if(!particles[i].alive)particles.splice(i,1);}
 
     // sort nodes back-to-front for painter's algorithm
-    const sortedNodes=[...this.nodes].sort((a,b)=>b.wz-a.wz);
+    // sort back-to-front by camera-space depth (projZ)
+    const sortedNodes=[...this.nodes].sort((a,b)=>b.projZ-a.projZ);
     const sortedConns=[...this.connections].sort((a,b)=>
-      Math.max(b.source.wz,b.target.wz)-Math.max(a.source.wz,a.target.wz));
+      Math.max(b.source.projZ,b.target.projZ)-Math.max(a.source.projZ,a.target.projZ));
 
     this.bgFrameCounter++;
     if(this.bgFrameCounter%3===0)this.renderer.drawBackground(time,globalEnergy);
