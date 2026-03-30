@@ -54,9 +54,9 @@ const CFG = {
   ADAPTATION_RATE: 0.0008,
   BASE_OCTAVE: 3,
   OCTAVE_SPREAD: 2,
-  REVERB_DECAY: 3.5,
-  NOTE_DURATION: 0.8,
-  MASTER_VOLUME: 0.14,
+  REVERB_DECAY: 5,
+  NOTE_DURATION: 3,         // bowls ring long
+  MASTER_VOLUME: 0.12,
   TRAIL_ALPHA: 0.015,
   NODE_BASE_RADIUS: 2.5,
   NODE_GLOW_RADIUS: 65,
@@ -179,18 +179,31 @@ const cycler = {
   nextPalette() { return PALETTES[this.nextPaletteIndex].colors; },
   currentScale() { return SCALES[this.scaleIndex]; },
 
-  getColor(nodeIndex) {
-    const cur = this.currentPalette()[nodeIndex % this.currentPalette().length];
-    if (this.paletteFade < 0.01) return { ...cur };
-    const nxt = this.nextPalette()[nodeIndex % this.nextPalette().length];
-    const f = this.paletteFade;
-    // interpolate hue on shortest path
-    let dh = nxt.h - cur.h;
+  // color based on position along torus (0-1 normalized)
+  getColor(nodeIndex, torusPosition) {
+    const pal = this.currentPalette();
+    const npal = this.nextPalette();
+    // smooth position along palette using torus angle
+    const t = (torusPosition || (nodeIndex / CFG.NODE_COUNT)) % 1;
+    const fi = t * (pal.length - 1);
+    const i0 = Math.floor(fi), i1 = (i0 + 1) % pal.length;
+    const blend = fi - i0;
+    // interpolate between adjacent palette colors
+    const cur = this.lerpColor(pal[i0], pal[i1], blend);
+    if (this.paletteFade < 0.01) return cur;
+    const nfi = t * (npal.length - 1);
+    const ni0 = Math.floor(nfi), ni1 = (ni0 + 1) % npal.length;
+    const nxt = this.lerpColor(npal[ni0], npal[ni1], nfi - ni0);
+    return this.lerpColor(cur, nxt, this.paletteFade);
+  },
+
+  lerpColor(a, b, f) {
+    let dh = b.h - a.h;
     if (dh > 180) dh -= 360; if (dh < -180) dh += 360;
     return {
-      h: (cur.h + dh * f + 360) % 360,
-      s: cur.s + (nxt.s - cur.s) * f,
-      l: cur.l + (nxt.l - cur.l) * f,
+      h: (a.h + dh * f + 360) % 360,
+      s: a.s + (b.s - a.s) * f,
+      l: a.l + (b.l - a.l) * f,
     };
   },
 
@@ -216,15 +229,15 @@ const cycler = {
       this.paletteFade = 0;
     }
 
-    // update node colors
+    // update node colors based on torus position — smooth gradient
     for (const node of nodes) {
-      const target = this.getColor(node.id);
-      // smooth chase toward target
+      const torusPos = ((node.torusU || 0) / TAU + 1) % 1; // 0-1 around major circle
+      const target = this.getColor(node.id, torusPos);
       let dh = target.h - node.color.h;
       if (dh > 180) dh -= 360; if (dh < -180) dh += 360;
-      node.color.h = (node.color.h + dh * 0.05 + 360) % 360;
-      node.color.s += (target.s - node.color.s) * 0.05;
-      node.color.l += (target.l - node.color.l) * 0.05;
+      node.color.h = (node.color.h + dh * 0.04 + 360) % 360;
+      node.color.s += (target.s - node.color.s) * 0.04;
+      node.color.l += (target.l - node.color.l) * 0.04;
     }
 
     // scale cycling
@@ -483,8 +496,8 @@ class Node {
     this.potential=CFG.RESTING_POTENTIAL+Math.random()*0.1;
     this.fired=false;this.lastFireTime=-Infinity;
     this.connections=[];this.pendingInputs=[];
-    this.color=cycler.getColor(id);
-    this.color.h+=(Math.random()*20-10);
+    this.color=cycler.getColor(id, id/CFG.NODE_COUNT);
+    this.color.h+=(Math.random()*10-5); // slight variation, not too random
     this.octave=CFG.BASE_OCTAVE+Math.floor(id*CFG.OCTAVE_SPREAD/CFG.NODE_COUNT);
     this.freq=cycler.getFreq(id,this.octave);
     this.glowIntensity=0;this.trail=[];
@@ -646,18 +659,18 @@ class Connection{
 
 // ─── AUDIO ENGINE ────────────────────────────────────────────
 class AudioEngine{
-  constructor(){this.ctx=null;this.masterGain=null;this.activeVoices=0;this.maxVoices=14;}
+  constructor(){this.ctx=null;this.masterGain=null;this.activeVoices=0;this.maxVoices=8;}
   async init(){
     this.ctx=new(window.AudioContext||window.webkitAudioContext)();
     this.compressor=this.ctx.createDynamicsCompressor();
     this.compressor.threshold.value=-20;this.compressor.knee.value=10;
     this.compressor.ratio.value=8;this.compressor.attack.value=0.005;this.compressor.release.value=0.1;
     this.masterGain=this.ctx.createGain();this.masterGain.gain.value=CFG.MASTER_VOLUME;
-    this.delayNode=this.ctx.createDelay(1);this.delayNode.delayTime.value=0.42;
-    const dFB=this.ctx.createGain();dFB.gain.value=0.3;
-    const dF=this.ctx.createBiquadFilter();dF.type='lowpass';dF.frequency.value=2000;
+    this.delayNode=this.ctx.createDelay(2);this.delayNode.delayTime.value=0.6;
+    const dFB=this.ctx.createGain();dFB.gain.value=0.35;
+    const dF=this.ctx.createBiquadFilter();dF.type='lowpass';dF.frequency.value=1500;
     this.convolver=this.ctx.createConvolver();this.convolver.buffer=this.createReverbIR();
-    const rG=this.ctx.createGain();rG.gain.value=0.55;
+    const rG=this.ctx.createGain();rG.gain.value=0.65;
     this.masterGain.connect(this.compressor);this.compressor.connect(this.ctx.destination);
     this.compressor.connect(this.delayNode);this.delayNode.connect(dF);dF.connect(dFB);
     dFB.connect(this.delayNode);dF.connect(this.ctx.destination);
@@ -674,63 +687,171 @@ class AudioEngine{
     if(!this.ctx||this.activeVoices>=this.maxVoices)return;
     this.activeVoices++;
     const now=this.ctx.currentTime;
-    const isLow=node.freq<200,isHigh=node.freq>600;
-    const duration=isLow?1.2+Math.random()*0.5:isHigh?0.4+Math.random()*0.3:0.7+Math.random()*0.4;
+    const f=node.freq;
 
-    // depth-based volume: closer = louder
-    const depthVol = 0.3 + node.depthNorm * 0.7; // 0.3 at far, 1.0 at near
-    const vol=(0.25+node.potential*0.35)*depthVol;
+    // singing bowl duration — they ring long
+    const duration = CFG.NOTE_DURATION + Math.random() * 1.5;
 
-    const osc1=this.ctx.createOscillator();osc1.type='sine';osc1.frequency.value=node.freq;
-    const osc2=this.ctx.createOscillator();osc2.type=isLow?'sine':'triangle';osc2.frequency.value=node.freq*2.002;
-    const osc3=this.ctx.createOscillator();osc3.type='sine';osc3.frequency.value=node.freq*0.999;
-    const osc4=this.ctx.createOscillator();osc4.type='sine';osc4.frequency.value=node.freq*0.5;
-    const vibrato=this.ctx.createOscillator();const vibG=this.ctx.createGain();
-    vibrato.type='sine';vibrato.frequency.value=4+Math.random()*2;
-    vibG.gain.setValueAtTime(0,now);vibG.gain.linearRampToValueAtTime(0,now+duration*0.3);
-    vibG.gain.linearRampToValueAtTime(node.freq*0.008,now+duration*0.6);
-    vibrato.connect(vibG);vibG.connect(osc1.frequency);vibG.connect(osc3.frequency);
-    const g1=this.ctx.createGain(),g2=this.ctx.createGain(),g3=this.ctx.createGain(),g4=this.ctx.createGain();
-    const atk=isLow?0.08:isHigh?0.005:0.03;const peak=now+atk,sus=now+duration*0.35,rel=now+duration;
-    g1.gain.setValueAtTime(0,now);g1.gain.linearRampToValueAtTime(vol*0.8,peak);
-    g1.gain.linearRampToValueAtTime(vol,sus);g1.gain.exponentialRampToValueAtTime(vol*0.3,now+duration*0.7);
-    g1.gain.exponentialRampToValueAtTime(0.001,rel+0.3);
-    g2.gain.setValueAtTime(0,now);g2.gain.linearRampToValueAtTime(vol*0.2,now+0.01);
-    g2.gain.exponentialRampToValueAtTime(vol*0.06,now+duration*0.5);g2.gain.exponentialRampToValueAtTime(0.001,rel);
-    g3.gain.setValueAtTime(0,now);g3.gain.linearRampToValueAtTime(vol*0.3,peak);
-    g3.gain.exponentialRampToValueAtTime(0.001,rel+0.2);
-    const subV=isHigh?0.02:isLow?vol*0.15:vol*0.08;
-    g4.gain.setValueAtTime(0,now);g4.gain.linearRampToValueAtTime(subV,now+0.1);
-    g4.gain.exponentialRampToValueAtTime(0.001,rel);
-    const flt=this.ctx.createBiquadFilter();flt.type='lowpass';
-    const fP=isHigh?node.freq*6:node.freq*5;
-    flt.frequency.setValueAtTime(node.freq*1.2,now);flt.frequency.exponentialRampToValueAtTime(fP,peak);
-    flt.frequency.exponentialRampToValueAtTime(node.freq*2.5,now+duration*0.4);
-    flt.frequency.exponentialRampToValueAtTime(node.freq*1.2,rel);flt.Q.value=isHigh?4:2.5;
-    const fLFO=this.ctx.createOscillator();const fLG=this.ctx.createGain();
-    fLFO.type='sine';fLFO.frequency.value=1.5+Math.random()*2;fLG.gain.value=node.freq*0.5;
-    fLFO.connect(fLG);fLG.connect(flt.frequency);
+    // depth-based volume
+    const depthVol = 0.3 + node.depthNorm * 0.7;
+    const vol = (0.15 + node.potential * 0.2) * depthVol;
 
-    // depth-based pan: closer nodes can pan wider, far nodes more centered
-    const pan=this.ctx.createStereoPanner();
-    const panBase = (node.sx / window.innerWidth) * 2 - 1;
-    pan.pan.value = panBase * (0.3 + node.depthNorm * 0.5);
+    // ─── singing bowl partials ───
+    // bowls have inharmonic spectra — characteristic ratios
+    const partials = [
+      { ratio: 1,      gain: 1,    type: 'sine' },   // fundamental
+      { ratio: 2.71,   gain: 0.45, type: 'sine' },   // 2nd partial (not octave)
+      { ratio: 5.4,    gain: 0.2,  type: 'sine' },   // 3rd partial
+      { ratio: 1.002,  gain: 0.6,  type: 'sine' },   // detuned fundamental — creates beating
+      { ratio: 2.716,  gain: 0.25, type: 'sine' },   // detuned 2nd — beating in upper partial
+    ];
 
-    // depth-based filter: far nodes are more muffled
+    const oscNodes = [];
+    const gainNodes = [];
+    const sumGain = this.ctx.createGain();
+    sumGain.gain.value = 1;
+
+    for (const p of partials) {
+      const osc = this.ctx.createOscillator();
+      osc.type = p.type;
+      osc.frequency.value = f * p.ratio;
+      // slight random detune per voice for natural variation
+      osc.detune.value = (Math.random() - 0.5) * 4;
+
+      const gain = this.ctx.createGain();
+      const pVol = vol * p.gain;
+
+      // bowl envelope: soft strike attack, long exponential decay
+      const attack = 0.06 + Math.random() * 0.04; // 60-100ms — mallet strike
+      gain.gain.setValueAtTime(0, now);
+      gain.gain.linearRampToValueAtTime(pVol, now + attack);
+      // initial bright ring
+      gain.gain.setValueAtTime(pVol, now + attack + 0.05);
+      // long exponential decay — higher partials decay faster
+      const decayRate = 1 + (p.ratio - 1) * 0.3;
+      const partialEnd = now + duration / decayRate;
+      gain.gain.exponentialRampToValueAtTime(pVol * 0.15, now + duration * 0.4 / decayRate);
+      gain.gain.exponentialRampToValueAtTime(0.001, partialEnd);
+
+      osc.connect(gain);
+      gain.connect(sumGain);
+      oscNodes.push(osc);
+      gainNodes.push(gain);
+    }
+
+    // ─── strike transient — wooden mallet ping ───
+    // short noise burst filtered to sound like wood-on-metal contact
+    const strikeLen = 0.04 + Math.random() * 0.02; // 40-60ms
+    const strikeBuffer = this.ctx.createBuffer(1, Math.ceil(this.ctx.sampleRate * strikeLen), this.ctx.sampleRate);
+    const strikeData = strikeBuffer.getChannelData(0);
+    for (let i = 0; i < strikeData.length; i++) {
+      const t = i / strikeData.length;
+      // sharp attack, fast decay — shaped noise
+      const env = Math.exp(-t * 30) * (1 - Math.exp(-t * 500));
+      strikeData[i] = (Math.random() * 2 - 1) * env;
+    }
+    const strikeSource = this.ctx.createBufferSource();
+    strikeSource.buffer = strikeBuffer;
+
+    // bandpass filter to give it a woody knock character
+    const strikeBP = this.ctx.createBiquadFilter();
+    strikeBP.type = 'bandpass';
+    strikeBP.frequency.value = f * 3 + 800; // tuned to bowl but with wood character
+    strikeBP.Q.value = 2;
+
+    // high shelf to add the metallic click
+    const strikeHigh = this.ctx.createBiquadFilter();
+    strikeHigh.type = 'highshelf';
+    strikeHigh.frequency.value = 3000;
+    strikeHigh.gain.value = 6;
+
+    const strikeGain = this.ctx.createGain();
+    strikeGain.gain.value = vol * 1.8; // strike is louder than sustain
+
+    // strike routes dry — bypass reverb/delay, go straight to compressor
+    const strikePan = this.ctx.createStereoPanner();
+    strikePan.pan.value = ((node.sx / window.innerWidth) * 2 - 1) * (0.3 + node.depthNorm * 0.5);
+    strikeSource.connect(strikeBP);
+    strikeBP.connect(strikeHigh);
+    strikeHigh.connect(strikeGain);
+    strikeGain.connect(strikePan);
+    strikePan.connect(this.ctx.destination); // completely dry — no compressor/reverb/delay
+
+    // pitched ping — also dry, no reverb
+    const ping = this.ctx.createOscillator();
+    ping.type = 'sine';
+    ping.frequency.value = f * 4.2;
+    const pingGain = this.ctx.createGain();
+    pingGain.gain.setValueAtTime(vol * 0.5, now);
+    pingGain.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
+    ping.connect(pingGain);
+    pingGain.connect(strikePan); // same dry path
+
+    strikeSource.start(now);
+    ping.start(now);
+    ping.stop(now + 0.1);
+
+    // slow wobble — characteristic of struck bowls
+    const wobble = this.ctx.createOscillator();
+    const wobbleGain = this.ctx.createGain();
+    wobble.type = 'sine';
+    wobble.frequency.value = 0.5 + Math.random() * 1.5; // very slow 0.5-2 Hz
+    wobbleGain.gain.setValueAtTime(0, now);
+    wobbleGain.gain.linearRampToValueAtTime(f * 0.003, now + duration * 0.2);
+    wobbleGain.gain.linearRampToValueAtTime(f * 0.001, now + duration);
+    wobble.connect(wobbleGain);
+    // apply wobble to fundamental partials
+    wobbleGain.connect(oscNodes[0].frequency);
+    wobbleGain.connect(oscNodes[3].frequency);
+
+    // amplitude modulation — the "singing" shimmer
+    const amLFO = this.ctx.createOscillator();
+    const amGain = this.ctx.createGain();
+    amLFO.type = 'sine';
+    // AM rate = difference between detuned pairs creates natural beating
+    // add a slow additional AM for shimmer
+    amLFO.frequency.value = 2 + Math.random() * 3;
+    amGain.gain.value = 0.12; // subtle
+    amLFO.connect(amGain);
+    amGain.connect(sumGain.gain);
+
+    // filter — bowls are bright on strike, darken as they ring
+    const flt = this.ctx.createBiquadFilter();
+    flt.type = 'lowpass';
+    flt.Q.value = 1.5;
+    flt.frequency.setValueAtTime(f * 8, now);
+    flt.frequency.exponentialRampToValueAtTime(f * 5, now + 0.15); // bright attack
+    flt.frequency.exponentialRampToValueAtTime(f * 2, now + duration * 0.5);
+    flt.frequency.exponentialRampToValueAtTime(f * 1.2, now + duration);
+
+    // slight resonance peak for metallic quality
+    const resPeak = this.ctx.createBiquadFilter();
+    resPeak.type = 'peaking';
+    resPeak.frequency.value = f * 2.71; // boost the characteristic 2nd partial
+    resPeak.Q.value = 3;
+    resPeak.gain.value = 4;
+
+    // depth panning and muffling
+    const pan = this.ctx.createStereoPanner();
+    pan.pan.value = ((node.sx / window.innerWidth) * 2 - 1) * (0.3 + node.depthNorm * 0.5);
+
     const depthFilter = this.ctx.createBiquadFilter();
     depthFilter.type = 'lowpass';
-    depthFilter.frequency.value = 1000 + node.depthNorm * 8000; // 1k far, 9k close
-    depthFilter.Q.value = 0.5;
+    depthFilter.frequency.value = 800 + node.depthNorm * 6000;
+    depthFilter.Q.value = 0.3;
 
-    osc1.connect(g1);osc2.connect(g2);osc3.connect(g3);osc4.connect(g4);
-    g1.connect(flt);g2.connect(flt);g3.connect(flt);g4.connect(flt);
-    flt.connect(depthFilter);depthFilter.connect(pan);pan.connect(this.masterGain);
-    const end=rel+0.4;
-    osc1.start(now);osc2.start(now);osc3.start(now);osc4.start(now);
-    vibrato.start(now);fLFO.start(now);
-    osc1.stop(end);osc2.stop(end);osc3.stop(end);osc4.stop(end);
-    vibrato.stop(end);fLFO.stop(end);
-    osc1.onended=()=>{this.activeVoices--;};
+    // routing
+    sumGain.connect(flt);
+    flt.connect(resPeak);
+    resPeak.connect(depthFilter);
+    depthFilter.connect(pan);
+    pan.connect(this.masterGain);
+
+    const end = now + duration + 0.5;
+    for (const osc of oscNodes) { osc.start(now); osc.stop(end); }
+    wobble.start(now); wobble.stop(end);
+    amLFO.start(now); amLFO.stop(end);
+    oscNodes[0].onended = () => { this.activeVoices--; };
   }
 }
 
