@@ -65,7 +65,7 @@ const CFG = {
   // 3D — orbiting camera + torus geometry
   // these are scale factors relative to viewport, computed at init
   FOCAL_LENGTH_FACTOR: 0.9,  // * min(w,h)
-  CAMERA_DIST_FACTOR: 0.7,   // * min(w,h)
+  CAMERA_DIST_FACTOR: 0.58,  // * min(w,h) — closer
   CAMERA_ORBIT_SPEED: 0.06,
   CAMERA_PITCH_AMP: 0.3,
   CAMERA_PITCH_SPEED: 0.04,
@@ -918,34 +918,34 @@ class Renderer{
     const glowR=CFG.NODE_GLOW_RADIUS*(breathe+intensity*1.5)*bMod*sc;
     if(glowR>2){
       const grad=ctx.createRadialGradient(x,y,0,x,y,glowR);
-      grad.addColorStop(0,`hsla(${color.h+hShift},${color.s}%,${color.l+15}%,${intensity*0.4*df})`);
-      grad.addColorStop(0.15,`hsla(${color.h+hShift},${color.s}%,${color.l+8}%,${intensity*0.25*df})`);
-      grad.addColorStop(0.35,`hsla(${(color.h+25+hShift)%360},${color.s*0.8}%,${color.l}%,${intensity*0.12*df})`);
-      grad.addColorStop(0.6,`hsla(${(color.h+50+hShift)%360},${color.s*0.5}%,${color.l-5}%,${intensity*0.04*df})`);
+      grad.addColorStop(0,`hsla(${color.h+hShift},${color.s}%,${color.l+12}%,${intensity*0.3*df})`);
+      grad.addColorStop(0.15,`hsla(${color.h+hShift},${color.s}%,${color.l+6}%,${intensity*0.18*df})`);
+      grad.addColorStop(0.35,`hsla(${(color.h+25+hShift)%360},${color.s*0.7}%,${color.l}%,${intensity*0.08*df})`);
+      grad.addColorStop(0.65,`hsla(${(color.h+50+hShift)%360},${color.s*0.4}%,${color.l-5}%,${intensity*0.025*df})`);
       grad.addColorStop(1,`hsla(${color.h},${color.s}%,${color.l}%,0)`);
       ctx.beginPath();ctx.arc(x,y,glowR,0,TAU);ctx.fillStyle=grad;ctx.fill();}
 
     // mid glow — wider
     const midR=(CFG.NODE_BASE_RADIUS+14*(breathe*0.5+intensity*0.8))*sc;
     const g2=ctx.createRadialGradient(x,y,0,x,y,midR);
-    g2.addColorStop(0,`hsla(${color.h+hShift},${Math.min(100,color.s+10)}%,${Math.min(88,color.l+intensity*30)}%,${(0.3+intensity*0.35)*df})`);
+    g2.addColorStop(0,`hsla(${color.h+hShift},${Math.min(100,color.s+10)}%,${Math.min(80,color.l+intensity*25)}%,${(0.2+intensity*0.25)*df})`);
     g2.addColorStop(1,`hsla(${color.h},${color.s}%,${color.l}%,0)`);
     ctx.beginPath();ctx.arc(x,y,midR,0,TAU);ctx.fillStyle=g2;ctx.fill();
 
-    // core — smaller, softer
-    const coreR=(CFG.NODE_BASE_RADIUS+potential*1.5+glowIntensity*4)*sc;
+    // core — dim, soft
+    const coreR=(CFG.NODE_BASE_RADIUS+potential*1+glowIntensity*3)*sc;
     ctx.beginPath();ctx.arc(x,y,coreR,0,TAU);
-    ctx.fillStyle=`hsla(${color.h+hShift},${color.s}%,${Math.min(92,color.l+glowIntensity*30)}%,${(0.5+intensity*0.25)*df})`;
+    ctx.fillStyle=`hsla(${color.h+hShift},${color.s}%,${Math.min(80,color.l+glowIntensity*20)}%,${(0.3+intensity*0.2)*df})`;
     ctx.fill();
 
-    // white-hot — gentler
-    if(glowIntensity>0.4){
-      const wR=coreR*0.6;
-      const g3=ctx.createRadialGradient(x,y,0,x,y,wR+3*sc);
-      g3.addColorStop(0,`rgba(255,255,255,${glowIntensity*0.6*df})`);
-      g3.addColorStop(0.3,`hsla(${color.h+hShift},40%,90%,${glowIntensity*0.3*df})`);
+    // white-hot — subtle
+    if(glowIntensity>0.5){
+      const wR=coreR*0.7;
+      const g3=ctx.createRadialGradient(x,y,0,x,y,wR+4*sc);
+      g3.addColorStop(0,`rgba(255,255,255,${glowIntensity*0.3*df})`);
+      g3.addColorStop(0.25,`hsla(${color.h+hShift},40%,85%,${glowIntensity*0.15*df})`);
       g3.addColorStop(1,`hsla(${color.h},${color.s}%,${color.l}%,0)`);
-      ctx.beginPath();ctx.arc(x,y,wR+3*sc,0,TAU);ctx.fillStyle=g3;ctx.fill();}
+      ctx.beginPath();ctx.arc(x,y,wR+4*sc,0,TAU);ctx.fillStyle=g3;ctx.fill();}
 
     // dying flicker
     if(node.golState==='dying'){
@@ -962,7 +962,7 @@ class Renderer{
       const lr=p.life/p.maxLife;const alpha=lr*0.85*proj.depthFade;
       const r=p.size*(0.3+lr*0.7)*proj.scale;
 
-      // draw flare ribbon trail — subtle
+      // flare ribbon — wide, diffuse, no hard edges
       if(p.isFlare&&p.ribbon.length>1){
         ctx.beginPath();
         let first=true;
@@ -972,26 +972,28 @@ class Renderer{
           else ctx.lineTo(pp.sx,pp.sy);
         }
         ctx.lineTo(proj.sx,proj.sy);
-        ctx.strokeStyle=`hsla(${p.color.h},${p.color.s}%,${p.color.l}%,${alpha*0.25})`;
-        ctx.lineWidth=r*1.8;ctx.lineCap='round';ctx.stroke();
-        // inner ribbon
-        ctx.strokeStyle=`hsla(${p.color.h},${Math.min(100,p.color.s+10)}%,${Math.min(85,p.color.l+10)}%,${alpha*0.15})`;
-        ctx.lineWidth=r*0.8;ctx.stroke();
+        // wide soft outer stroke
+        ctx.strokeStyle=`hsla(${p.color.h},${color.s*0.6}%,${p.color.l}%,${alpha*0.1})`;
+        ctx.lineWidth=r*5;ctx.lineCap='round';ctx.stroke();
+        // medium inner glow
+        ctx.strokeStyle=`hsla(${p.color.h},${p.color.s}%,${p.color.l}%,${alpha*0.15})`;
+        ctx.lineWidth=r*2;ctx.stroke();
       }
 
-      // glow halo — smaller for flares
-      const glowR=p.isFlare?r*3:r*3;
+      // glow halo — wide and soft
+      const glowR=p.isFlare?r*5:r*3.5;
       const grad=ctx.createRadialGradient(proj.sx,proj.sy,0,proj.sx,proj.sy,glowR);
-      grad.addColorStop(0,`hsla(${p.color.h},${p.color.s}%,${p.color.l}%,${alpha*(p.isFlare?0.4:0.7)})`);
-      grad.addColorStop(0.5,`hsla(${p.color.h},${p.color.s}%,${p.color.l}%,${alpha*0.1})`);
+      const pa=p.isFlare?0.2:0.5;
+      grad.addColorStop(0,`hsla(${p.color.h},${p.color.s}%,${p.color.l}%,${alpha*pa})`);
+      grad.addColorStop(0.3,`hsla(${p.color.h},${p.color.s}%,${p.color.l}%,${alpha*pa*0.3})`);
       grad.addColorStop(1,`hsla(${p.color.h},${p.color.s}%,${p.color.l}%,0)`);
       ctx.beginPath();ctx.arc(proj.sx,proj.sy,glowR,0,TAU);ctx.fillStyle=grad;ctx.fill();
 
-      // core
-      ctx.beginPath();ctx.arc(proj.sx,proj.sy,r,0,TAU);
-      const coreLum=p.isFlare?Math.min(80,p.color.l+15):Math.min(90,p.color.l+20);
-      ctx.fillStyle=`hsla(${p.color.h},${p.color.s}%,${coreLum}%,${alpha*0.7})`;
-      ctx.fill();}
+      // soft core — no hard dot for flares
+      if(!p.isFlare){
+        ctx.beginPath();ctx.arc(proj.sx,proj.sy,r,0,TAU);
+        ctx.fillStyle=`hsla(${p.color.h},${p.color.s}%,${Math.min(80,p.color.l+15)}%,${alpha*0.5})`;
+        ctx.fill();}}
   }
 
   drawBloom(nodes,connections){
