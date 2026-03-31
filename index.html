@@ -114,10 +114,10 @@ const CFG = {
   SCALE_GLIDE_TIME: 2000,         // ms to glide to new pitch
 
   // solar flares
-  FLARE_COUNT: 3,          // flares per firing
-  FLARE_ARC_PARTICLES: 5,  // particles per flare arc
-  FLARE_GRAVITY: 0.0025,   // pull back toward origin (tighter arcs)
-  MAX_PARTICLES: 800,
+  FLARE_COUNT: 2,          // flares per firing
+  FLARE_ARC_PARTICLES: 4,  // particles per flare arc
+  FLARE_GRAVITY: 0.003,    // tighter arcs
+  MAX_PARTICLES: 400,
 };
 
 // ─── COLOR PALETTES ──────────────────────────────────────────
@@ -409,7 +409,7 @@ class Particle {
     this.ox=originX;this.oy=originY;this.oz=originZ;
     this.isFlare=isFlare||false;
     // trail history for ribbon rendering
-    this.ribbon=[];this.ribbonMax=isFlare?8:0;
+    this.ribbon=[];this.ribbonMax=isFlare?5:0;
   }
   update(dt){
     // store ribbon point before moving
@@ -423,8 +423,8 @@ class Particle {
       const dx=this.ox-this.wx,dy=this.oy-this.wy,dz=this.oz-this.wz;
       const grav=CFG.FLARE_GRAVITY;
       this.vx+=dx*grav;this.vy+=dy*grav;this.vz+=dz*grav*0.5;
-      // slight drag
-      this.vx*=0.995;this.vy*=0.995;this.vz*=0.995;
+      // drag — flares decelerate quickly
+      this.vx*=0.988;this.vy*=0.988;this.vz*=0.988;
     } else {
       this.vx*=0.97;this.vy*=0.97;this.vz*=0.97;
     }
@@ -444,7 +444,7 @@ function emitSolarFlares(wx,wy,wz,color,flareCount){
     const baseVy=Math.sin(flareAngle)*ce*flareSpeed;
     const baseVz=Math.sin(flareElev)*flareSpeed*0.4;
     const flareHue=color.h+(Math.random()*50-25);
-    const flareLife=500+Math.random()*700;
+    const flareLife=300+Math.random()*400;
 
     for(let i=0;i<CFG.FLARE_ARC_PARTICLES&&particles.length<CFG.MAX_PARTICLES;i++){
       const spread=0.12;
@@ -456,8 +456,8 @@ function emitSolarFlares(wx,wy,wz,color,flareCount){
         baseVy*speedMult+(Math.random()-0.5)*spread,
         baseVz*speedMult+(Math.random()-0.5)*spread*0.5,
         {h:(flareHue+i*4)%360,s:Math.min(100,color.s+5),l:Math.min(70,color.l+10-i*2)},
-        flareLife*0.7-i*50,
-        0.6+Math.random()*1.5-i*0.1,
+        flareLife-i*40,
+        0.5+Math.random()*1.2-i*0.1,
         wx,wy,wz,true
       ));
     }
@@ -502,6 +502,10 @@ class Node {
     this.freq=cycler.getFreq(id,this.octave);
     this.glowIntensity=0;this.trail=[];
     this.pulsePhase=Math.random()*TAU;this.breathe=0;
+    // audio-visual sync: tracks the bowl envelope visually
+    this.ringEnergy=0;      // long sustained glow matching bowl ring
+    this.ringDecayRate=0;   // set when fired, matches note duration
+    this.strikeFlash=0;     // sharp attack flash matching mallet hit
     this.noiseOffsetX=Math.random()*1000;this.noiseOffsetY=Math.random()*1000;
     this.orbitAngle=Math.random()*TAU;
     this.orbitSpeed=(0.0003+Math.random()*0.0006)*(Math.random()>0.5?1:-1);
@@ -544,10 +548,26 @@ class Node {
     this.potential=Math.max(0,Math.min(1,this.potential));
     this.fired=false;
     if(this.potential>=CFG.FIRE_THRESHOLD&&!this.inRefractory(now))this.fire(now);
-    this.glowIntensity*=0.92;
+    // visual envelope tracks audio bowl envelope
+    this.strikeFlash*=0.85; // fast decay — matches the dry ping
+    this.ringEnergy=Math.max(0, this.ringEnergy - this.ringDecayRate*dt);
+    // glow is combination of strike flash + sustained ring
+    this.glowIntensity = this.strikeFlash + this.ringEnergy * 0.7;
+    // subtle pulsing synced to bowl beating (~1-2Hz visual throb)
+    if(this.ringEnergy > 0.05) {
+      const beatPhase = (now - this.lastFireTime) * 0.003;
+      this.glowIntensity += this.ringEnergy * 0.15 * Math.sin(beatPhase * 1.5) ;
+    }
+    this.glowIntensity = Math.max(0, Math.min(1, this.glowIntensity));
+
     this.breathe=0.35+0.2*Math.sin(now*0.002+this.pulsePhase);
-    this.waveAmplitude=Math.max(0,this.waveAmplitude-CFG.WAVE_DAMPING*dt);
+    // wave amplitude decays matching the ring
+    this.waveAmplitude=Math.max(0,this.waveAmplitude-CFG.WAVE_DAMPING*dt*0.7);
     this.waveAmplitude*=(1+(audioFB.waveMod()-1)*0.02);
+    // wave also pulses with the ring
+    if(this.ringEnergy > 0.05) {
+      this.waveAmplitude = Math.max(this.waveAmplitude, this.ringEnergy * 0.4);
+    }
 
     // 3D movement — constrained to torus surface
     const timeS=now*0.001;const ns=0.002;
@@ -618,14 +638,20 @@ class Node {
   }
 
   fire(now){
-    this.fired=true;this.lastFireTime=now;this.glowIntensity=1;
+    this.fired=true;this.lastFireTime=now;
+    // visual envelope synced to bowl audio
+    this.strikeFlash=1;          // bright instant flash for the mallet hit
+    this.ringEnergy=0.8;         // sustained glow for the bowl ring
+    const noteDur = CFG.NOTE_DURATION + 1; // approximate note duration
+    this.ringDecayRate = 0.8 / (noteDur * 1000); // decay over note duration
+    this.glowIntensity=1;
     this.waveOriginTime=now;this.waveAmplitude=1;
     emitSolarFlares(this.wx,this.wy,this.wz,this.color,CFG.FLARE_COUNT);
     for(const conn of this.connections){
       const str=CFG.TRANSMISSION_STRENGTH*conn.weight*CFG.DAMPENING_FACTOR;
       conn.target.pendingInputs.push({strength:str,arriveTime:now+CFG.TRANSMISSION_DELAY+Math.random()*30});
       conn.activity=1;conn.weight=Math.max(0.2,conn.weight-CFG.ADAPTATION_RATE);
-      for(let i=0;i<3;i++)emitConnParticle(this,conn.target,this.color);
+      emitConnParticle(this,conn.target,this.color);
     }
     this.potential=0;
     if(this.golState==='quiescent'||this.golState==='nascent'){this.golState='alive';this.golAge=0;}
@@ -654,7 +680,7 @@ class Connection{
     this.weight=0.5+Math.random()*0.5;this.activity=0;
     this.cpOffset=(Math.random()>0.5?1:-1)*(15+Math.random()*25);
   }
-  update(){this.activity*=0.91;this.weight=Math.min(1,this.weight+0.0002);}
+  update(){this.activity*=0.88;this.weight=Math.min(1,this.weight+0.0002);}
 }
 
 // ─── AUDIO ENGINE ────────────────────────────────────────────
@@ -884,8 +910,8 @@ class Renderer{
     // deep space
     ctx.fillStyle='#010104';ctx.fillRect(0,0,w,h);
 
-    // richer nebula — two layers at different scales
-    const step=12;
+    // nebula — coarser step for perf
+    const step=18;
     for(let x=0;x<w;x+=step){for(let y=0;y<h;y+=step){
       const nx=x*0.003,ny=y*0.003;
       const n1=noise2D(nx+nt,ny+nt*0.7);
@@ -942,7 +968,8 @@ class Renderer{
   drawConnection(conn){
     const{source:s,target:t,activity,weight,cpOffset}=conn;
     const df=Math.min(s.depthFade,t.depthFade);
-    const alpha=(0.015+activity*0.3+weight*0.01)*df;
+    if(df<0.03)return;
+    const alpha=(0.01+activity*0.2+weight*0.008)*df;
     if(alpha<0.01)return;
     const ctx=this.ctx;
     const mx=(s.sx+t.sx)/2,my=(s.sy+t.sy)/2;
@@ -953,59 +980,34 @@ class Renderer{
     ctx.beginPath();ctx.moveTo(s.sx,s.sy);ctx.quadraticCurveTo(cpx,cpy,t.sx,t.sy);
     const hMix=(s.color.h+t.color.h)/2+audioFB.colorShift()*0.5;
     const sMix=(s.color.s+t.color.s)/2;
-    // softer base line
-    ctx.strokeStyle=`hsla(${hMix},${sMix*0.4+activity*25}%,${40+activity*20}%,${alpha*0.7})`;
-    ctx.lineWidth=(0.3+activity*2)*avgSc;ctx.lineCap='round';ctx.stroke();
-    // diffuse glow line on top
-    if(activity>0.1){
-      ctx.strokeStyle=`hsla(${hMix},${sMix*0.6}%,${55+activity*20}%,${activity*0.2*df})`;
-      ctx.lineWidth=(1.5+activity*4)*avgSc;ctx.stroke();}
-    // softer energy orbs
-    if(activity>0.15){
-      const pc=activity>0.5?2:1;
-      for(let p=0;p<pc;p++){const tt=((1-activity)*0.9+p*0.2)%1;const mt=1-tt;
-        const px=mt*mt*s.sx+2*mt*tt*cpx+tt*tt*t.sx;const py=mt*mt*s.sy+2*mt*tt*cpy+tt*tt*t.sy;
-        const r=(3+activity*5)*avgSc;
-        const grad=ctx.createRadialGradient(px,py,0,px,py,r);
-        grad.addColorStop(0,`hsla(${hMix},${sMix}%,80%,${activity*0.5*df})`);
-        grad.addColorStop(0.3,`hsla(${hMix},${sMix}%,65%,${activity*0.15*df})`);
-        grad.addColorStop(1,`hsla(${hMix},${sMix}%,55%,0)`);
-        ctx.beginPath();ctx.arc(px,py,r,0,TAU);ctx.fillStyle=grad;ctx.fill();}
-    }
+    // single stroke — no glow overlay, no orbs (perf)
+    ctx.strokeStyle=`hsla(${hMix},${sMix*0.4+activity*20}%,${38+activity*18}%,${alpha*0.6})`;
+    ctx.lineWidth=(0.3+activity*1.5)*avgSc;ctx.lineCap='round';ctx.stroke();
   }
 
   drawWaves(nodes,now){
     const ctx=this.ctx;const bMod=audioFB.bloomMod();
     const prev=ctx.globalCompositeOperation;ctx.globalCompositeOperation='lighter';
     for(const node of nodes){
-      if(node.waveAmplitude<0.02)continue;
+      if(node.waveAmplitude<0.03)continue;
+      const{sx,sy,sc,depthFade}=node;
+      if(depthFade<0.05)continue;
       const elapsed=(now-node.waveOriginTime)*0.001;
       const waveFront=elapsed*CFG.WAVE_SPEED*1000;
       if(waveFront>CFG.WAVE_MAX_RADIUS)continue;
-      const{sx,sy,sc,depthFade}=node;const color=node.color;
-      const hShift=audioFB.colorShift();
-      const stepR=2.5;
-      // scale wave radius by perspective
-      for(let r=4;r<Math.min(waveFront,CFG.WAVE_MAX_RADIUS);r+=stepR){
-        const wave=node.getWaveAt(r,now);if(Math.abs(wave)<0.02)continue;
+      const color=node.color;const hShift=audioFB.colorShift();
+      // larger step = fewer draw calls, thicker strokes compensate
+      const stepR=6;
+      const limit=Math.min(waveFront,CFG.WAVE_MAX_RADIUS);
+      for(let r=6;r<limit;r+=stepR){
+        const wave=node.getWaveAt(r,now);if(Math.abs(wave)<0.03)continue;
         const absW=Math.abs(wave);const sign=wave>0?1:0;
         const hue=sign?color.h+hShift:(color.h+40+hShift)%360;
-        const lightness=sign?Math.min(90,color.l+absW*35):color.l-5;
-        const sat=Math.min(100,color.s*audioFB.satBoost());
-        const alpha=absW*0.25*bMod*depthFade;
-        const screenR=r*sc;
-        ctx.beginPath();ctx.arc(sx,sy,screenR,0,TAU);
-        ctx.strokeStyle=`hsla(${hue},${sat}%,${lightness}%,${alpha})`;
-        ctx.lineWidth=(1.5+absW*4)*sc;ctx.stroke();
-      }
-      if(waveFront>10&&waveFront<CFG.WAVE_MAX_RADIUS){
-        const screenWF=waveFront*sc;
-        const frontA=node.waveAmplitude*0.2*bMod*depthFade;
-        const grad=ctx.createRadialGradient(sx,sy,Math.max(0,screenWF-8*sc),sx,sy,screenWF+8*sc);
-        grad.addColorStop(0,`hsla(${color.h+hShift},${color.s}%,${color.l+15}%,0)`);
-        grad.addColorStop(0.5,`hsla(${color.h+hShift},${color.s}%,${color.l+20}%,${frontA})`);
-        grad.addColorStop(1,`hsla(${color.h+hShift},${color.s}%,${color.l+15}%,0)`);
-        ctx.beginPath();ctx.arc(sx,sy,screenWF+8*sc,0,TAU);ctx.fillStyle=grad;ctx.fill();
+        const lightness=sign?Math.min(85,color.l+absW*30):color.l-5;
+        const alpha=absW*0.2*bMod*depthFade;
+        ctx.beginPath();ctx.arc(sx,sy,r*sc,0,TAU);
+        ctx.strokeStyle=`hsla(${hue},${color.s}%,${lightness}%,${alpha})`;
+        ctx.lineWidth=(2+absW*5)*sc;ctx.stroke();
       }
     }
     ctx.globalCompositeOperation=prev;
@@ -1135,21 +1137,15 @@ class Renderer{
         if(wfr>10){gctx.beginPath();gctx.arc(node.sx,node.sy,wfr,0,TAU);
           gctx.strokeStyle=`hsla(${node.color.h},${node.color.s}%,70%,${node.waveAmplitude*0.35*node.depthFade})`;
           gctx.lineWidth=(10+node.waveAmplitude*10)*node.sc;gctx.stroke();}}}
-    for(const conn of connections){if(conn.activity<0.15)continue;
-      const s=conn.source,t=conn.target;
-      gctx.beginPath();gctx.moveTo(s.sx,s.sy);gctx.lineTo(t.sx,t.sy);
-      const hM=(s.color.h+t.color.h)/2;
-      gctx.strokeStyle=`hsla(${hM},90%,70%,${conn.activity*0.6*Math.min(s.depthFade,t.depthFade)})`;
-      gctx.lineWidth=(5+conn.activity*7)*(s.sc+t.sc)/2;gctx.stroke();}
+    // skip connection bloom — nodes + waves carry the glow
     gctx.restore();
     const bctx=this.bloom;const w=window.innerWidth,h=window.innerHeight;
     bctx.clearRect(0,0,w,h);bctx.globalCompositeOperation='lighter';
     const aS=Math.min(1.5,bMod);
-    // more diffuse bloom — less tight, more wide/ultra-wide
-    bctx.filter='blur(12px)';bctx.globalAlpha=0.5*aS;bctx.drawImage(this.glowBuffer,0,0,gw,gh,0,0,w,h);
-    bctx.filter='blur(30px)';bctx.globalAlpha=0.5*aS;bctx.drawImage(this.glowBuffer,0,0,gw,gh,0,0,w,h);
-    bctx.filter='blur(60px)';bctx.globalAlpha=0.4*aS;bctx.drawImage(this.glowBuffer,0,0,gw,gh,0,0,w,h);
-    bctx.filter='blur(110px)';bctx.globalAlpha=0.25*aS;bctx.drawImage(this.glowBuffer,0,0,gw,gh,0,0,w,h);
+    // 3-pass diffuse bloom
+    bctx.filter='blur(15px)';bctx.globalAlpha=0.55*aS;bctx.drawImage(this.glowBuffer,0,0,gw,gh,0,0,w,h);
+    bctx.filter='blur(45px)';bctx.globalAlpha=0.4*aS;bctx.drawImage(this.glowBuffer,0,0,gw,gh,0,0,w,h);
+    bctx.filter='blur(90px)';bctx.globalAlpha=0.25*aS;bctx.drawImage(this.glowBuffer,0,0,gw,gh,0,0,w,h);
     bctx.filter='none';bctx.globalAlpha=1;bctx.globalCompositeOperation='source-over';
   }
 }
